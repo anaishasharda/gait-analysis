@@ -79,7 +79,7 @@ def render(cfg: Config) -> None:
     ui.banner(summary.headline, summary.sub_headline, tone=summary.tone)
     _overview_tiles(summary)
     _latest_walk(summary)
-    _concerns(summary)
+    _concerns(summary, user_id)
     _charts(cfg, history, flags)
     _session_log(history, flags)
     _render_recording_history(history)
@@ -157,7 +157,7 @@ def _latest_walk(summary) -> None:
     ui.tiles(items)
 
 
-def _concerns(summary) -> None:
+def _concerns(summary, user_id: str) -> None:
     ui.section("Concerns",
                "Raised by the screening rules on saved walks. A concern is a prompt "
                "to look more closely, not a diagnosis.")
@@ -169,7 +169,10 @@ def _concerns(summary) -> None:
     for concern in active:
         _concern_card(concern, summary.n_sessions, muted=False)
 
-    if summary.recording_issues:
+    # Sample personas are staged demo data whose walks are metronome-paced
+    # practice recordings, so the recurring-problem advice is noise for them.
+    # Real profiles keep the banner.
+    if summary.recording_issues and not user_id.endswith("(Sample)"):
         problems = "; ".join(f"{title} ({n} of {summary.n_sessions} walks)"
                              for title, n in summary.recording_issues)
         ui.banner("A recurring recording problem may be affecting these numbers",
