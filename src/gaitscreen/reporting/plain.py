@@ -404,9 +404,8 @@ def _verdict(result, cards: list[MetricCard], n_measured: int,
         names = _join([c.name.lower() for c in attention])
         return (
             f"Worth discussing: {names}",
-            "One or more measures fall outside the range this tool uses as a "
-            "prompt to look more closely. That is not a diagnosis -- it is a "
-            "suggestion to raise it with a clinician." + caveat,
+            "One or more measures are worth a closer look. This is not a "
+            "diagnosis; it is a suggestion to raise them with a clinician." + caveat,
             "watch" if caveat else "attention",
         )
     if watch:

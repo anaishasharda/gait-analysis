@@ -279,9 +279,8 @@ def _verdict(summary: HistorySummary, latest: pd.Series) -> tuple[str, str, Tone
     if attention:
         return (
             f"Worth discussing: {_join([c.name.lower() for c in attention])}",
-            "The latest walk has measures outside the range this tool uses as a "
-            "prompt to look more closely. That is not a diagnosis -- it is a "
-            "suggestion to raise it with a clinician.",
+            "The latest walk has measures worth a closer look. This is not a "
+            "diagnosis; it is a suggestion to raise them with a clinician.",
             "attention",
         )
     if active:
