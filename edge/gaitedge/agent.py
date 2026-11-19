@@ -282,8 +282,12 @@ class Agent:
         job.data["analysis_s"] = round(time.time() - started, 1)
         job.data["summary"] = result.get("summary")
         if not result["summary"]["is_walk"]:
-            log.info("%s: no measurable walk (%s); discarded", job.id,
-                     result["summary"]["headline"])
+            headline = result["summary"]["headline"]
+            if self.settings["storage.keep_non_walk"]:
+                log.info("%s: no measurable walk (%s); kept in failed", job.id, headline)
+                self.spool.move(job, "failed", "no measurable walk", headline=headline)
+                return
+            log.info("%s: no measurable walk (%s); discarded", job.id, headline)
             shutil.rmtree(job.dir, ignore_errors=True)
             return
         log.info("%s analysed in %.0f s: %s", job.id, job.data["analysis_s"],

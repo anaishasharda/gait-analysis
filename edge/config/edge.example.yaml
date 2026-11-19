@@ -38,6 +38,7 @@ storage:
   max_disk_gb: 20
   keep_raw_after_upload: false   # raw footage of people is deleted once delivered
   keep_days: 14
+  keep_non_walk: false          # diagnosis: keep clips with no measurable walk (in failed)
 
 # Overrides to the shared analysis config. Leave empty: anything set here
 # makes this device measure differently from the others, and is reported with

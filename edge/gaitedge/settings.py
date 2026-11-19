@@ -96,6 +96,8 @@ DEFAULTS: dict[str, Any] = {
         "max_disk_gb": 20.0,     # oldest finished jobs are pruned past this
         "keep_raw_after_upload": False,  # privacy: delete raw walks once safe
         "keep_days": 14,
+        "keep_non_walk": False,  # diagnosis: keep clips with no measurable
+                                 # walk, in failed, instead of deleting them
     },
     "preview": {
         # A live view at http://<host>:<port>/, opened on an attached screen
