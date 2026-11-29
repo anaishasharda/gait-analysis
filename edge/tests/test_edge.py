@@ -315,3 +315,238 @@ def test_identity_setting_accepts_a_bare_yaml_off(settings_factory):
     assert settings_factory()["processing.identity"] == "faces"
     with pytest.raises(ValueError, match="processing.identity"):
         settings_factory(processing__identity="everything")
+
+
+# -- calibration -----------------------------------------------------------------
+FLOOR_MARKS = [[349.6, 478.3], [942.0, 478.2], [859.8, 408.7], [432.0, 408.7]]
+
+
+def _board_frame(x, y, distance, tilt, w=1280, h=720):
+    """A flat checkerboard (9x6 inner corners) as a real distortion-free camera sees it.
+
+    The board is placed in front of a pinhole camera and projected, so every
+    picture is one a real camera could take; warping a flat image freely
+    would give pictures no lens could, and mislead the calibration.
+    """
+    import cv2
+
+    tile, mm = 30, 0.025 / 30                  # texture pixels; metres per texture pixel
+    board = (np.indices((7, 10)).sum(0) % 2).astype(np.uint8) * 255
+    board = np.pad(np.kron(board, np.ones((tile, tile), np.uint8)), tile, constant_values=255)
+    bh, bw = board.shape
+    fx = 900.0
+    matrix = np.array([[fx, 0, w / 2], [0, fx, h / 2], [0, 0, 1]])
+    rot = cv2.Rodrigues(np.array([tilt, -tilt * 0.8, 0.05]))[0]
+    centre = np.linalg.inv(matrix) @ np.array([x * w, y * h, 1.0]) * distance
+    to_metres = np.array([[mm, 0, -bw * mm / 2], [0, mm, -bh * mm / 2], [0, 0, 1]])
+    homography = matrix @ np.column_stack([rot[:, 0], rot[:, 1], centre]) @ to_metres
+    frame = cv2.warpPerspective(board, homography, (w, h), borderValue=180)
+    return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+
+
+def test_calibration_choice_prefers_floor_marks_and_reports_it(settings_factory):
+    from gaitscreen.calibration.floor import FloorSetup
+
+    from gaitedge import geometry
+
+    s = settings_factory(processing__coverage_m=4.0)
+    calibration, lens, report = geometry.for_video(s, 1280, 720)
+    assert calibration.method == "two_point" and "coverage" in report["speed_from"]
+
+    FloorSetup.from_pixels(FLOOR_MARKS, 1280, 720, length_m=3, depth_m=1.2).save(
+        geometry.floor_path(s))
+    calibration, lens, report = geometry.for_video(s, 1280, 720)
+    assert calibration.method == "homography" and "floor marks" in report["speed_from"]
+
+    # A recording of another shape: the marks cannot apply, so speed falls back.
+    calibration, lens, report = geometry.for_video(s, 640, 480)
+    assert calibration.method == "two_point"
+    assert any("floor marks not used" in n for n in report["notes"])
+
+
+def test_calibration_page_saves_checks_and_refuses_bad_marks(settings_factory):
+    import urllib.error
+    import urllib.request
+
+    from gaitedge import calibrate_page, geometry
+    from gaitedge.agent import Agent
+    from gaitedge.preview import Preview
+
+    s = settings_factory()
+    agent = Agent(s)
+    agent.frame_size = (1280, 720)
+    get, post = calibrate_page.routes(agent)
+    agent._preview = Preview(port=0, get_routes=get, post_routes=post)
+    agent._preview.offer(np.full((720, 1280, 3), 120, np.uint8))
+    base = f"http://127.0.0.1:{agent._preview.port}"
+
+    def send(path, body):
+        request = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request) as reply:
+                return reply.status, json.loads(reply.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        assert b"Floor marks" in urllib.request.urlopen(base + "/calibrate").read()
+        status, reply = send("/calibrate/floor", {"points": FLOOR_MARKS[::-1], "length_m": 3,
+                                                  "depth_m": 1.2})
+        assert status == 400 and not geometry.floor_path(s).exists()
+        status, reply = send("/calibrate/floor", {"points": FLOOR_MARKS, "length_m": 3,
+                                                  "depth_m": 1.2, "diagonal_m": 3.23})
+        assert status == 200 and reply["ok"], reply
+        assert geometry.floor_path(s).exists()
+        check = urllib.request.urlopen(base + "/calibrate/check.jpg").read()
+        assert check[:2] == b"\xff\xd8"
+        state = json.loads(urllib.request.urlopen(base + "/calibrate/state").read())
+        assert state["floor"]["length_m"] == 3 and state["lens"] is None
+    finally:
+        agent._preview.close()
+
+
+def test_lens_session_collects_boards_and_saves_a_lens(settings_factory):
+    from gaitedge import calibrate_page, geometry
+    from gaitedge.agent import Agent
+
+    s = settings_factory()
+    agent = Agent(s)
+    agent.frame_size = (1280, 720)
+    _, post = calibrate_page.routes(agent)
+    assert post["/calibrate/lens/start"]({})[0] == 200
+    session = agent.lens_session
+    rng = np.random.default_rng(1)
+    for x in np.linspace(0.18, 0.82, 5):
+        for y in np.linspace(0.25, 0.75, 4):
+            session.offer(_board_frame(x, y, rng.uniform(0.45, 0.7), rng.uniform(-0.5, 0.5)))
+            for _ in range(100):                     # wait for the detector
+                time.sleep(0.02)
+                if session._queue.empty():
+                    break
+            time.sleep(0.05)
+    status = session.status()
+    assert status["ready"], status
+    code, _, body = post["/calibrate/lens/finish"]({})
+    reply = json.loads(body)
+    assert code == 200 and reply["ok"], reply
+    assert agent.lens_session is None, "recording resumes"
+    lens = geometry.load_lens(s)
+    assert lens.error_px < 1.0
+    # A distortion-free picture: the fitted lens should barely move points.
+    shift = lens.undistort_px([[200, 150], [1100, 600]], 1280, 720) - [[200, 150], [1100, 600]]
+    assert np.abs(shift).max() < 3.0
+
+
+def test_changes_are_only_taken_from_the_device_itself():
+    from gaitedge.preview import _is_local
+
+    assert _is_local("127.0.0.1") and _is_local("::1")
+    assert not _is_local("192.168.1.20")
+
+
+def test_command_line_loads_and_writes_a_board(tmp_path, settings_factory):
+    """Imports every command (a syntax slip in one breaks them all) and runs two."""
+    import cv2
+
+    from gaitedge import cli
+
+    s = settings_factory()
+    config = s.source
+    assert cli.main(["--config", str(config), "checkerboard",
+                     "--out", str(tmp_path / "b.png")]) == 0
+    board = cv2.imread(str(tmp_path / "b.png"))
+    from gaitscreen.calibration.lens import find_board
+    assert find_board(cv2.resize(board, None, fx=0.25, fy=0.25), (9, 6)) is not None
+    assert cli.main(["--config", str(config), "status"]) == 0
+
+
+def test_walks_page_lists_queue_shows_results_and_guards_replay(settings_factory):
+    import urllib.error
+    import urllib.request
+
+    from gaitedge import walks_page
+    from gaitedge.agent import Agent
+    from gaitedge.preview import Preview
+
+    s = settings_factory()
+    agent = Agent(s)
+    done = agent.spool.new_job("test-device", duration_s=20.0)
+    done.data.update(analysis_s=40.0, summary={"is_walk": True, "headline": "Typical walk",
+                                               "tone": "good", "quality_score": 0.9,
+                                               "strides_valid": 12})
+    done.save()
+    (done.dir / "result.json").write_text(json.dumps({
+        "summary": done.data["summary"], "metrics": {"gait_speed_mps": 1.1, "cadence_spm": 104},
+        "cards": [{"name": "Walking speed", "status": "good", "value": "1.10 m/s"}],
+        "identity": {"faces": [{"embedding": [0.1] * 128, "score": 0.9, "size_px": 80, "t": 1.0}]},
+        "events": [{"t": 1.0, "kind": "heel_strike", "side": "left"}]}))
+    (done.dir / "overlay.mp4").write_bytes(bytes(range(256)) * 4)
+    agent.spool.move(done, "done", "analysed on device")
+    waiting = agent.spool.new_job("test-device", duration_s=30.0)
+    agent.spool.move(waiting, "pending", "recorded")
+    agent.discarded.append({"id": "x", "headline": "No walk", "duration_s": 5.0})
+
+    get, prefix = walks_page.routes(agent)
+    preview = Preview(port=0, get_routes=get, prefix_routes=prefix)
+    base = f"http://127.0.0.1:{preview.port}"
+    try:
+        assert b"Walks" in urllib.request.urlopen(base + "/walks").read()
+        listing = json.loads(urllib.request.urlopen(base + "/walks/list").read())
+        assert listing["counts"]["done"] == 1 and listing["counts"]["pending"] == 1
+        assert listing["analysis_ratio"] == 2.0           # 40 s of work for 20 s of video
+        assert listing["backlog_s"] == 60                 # the waiting 30 s walk
+        row = next(j for j in listing["jobs"] if j["state"] == "done")
+        assert row["metrics"]["cadence_spm"] == 104 and row["faces"] == 1
+        assert listing["discarded"][0]["headline"] == "No walk"
+
+        detail = json.loads(urllib.request.urlopen(base + f"/walks/job/{done.id}").read())
+        assert detail["result"]["cards"][0]["value"] == "1.10 m/s"
+        assert "embedding" not in detail["result"]["identity"]["faces"][0]
+        assert detail["overlay_url"] and detail["media_allowed"]
+
+        ranged = urllib.request.urlopen(urllib.request.Request(
+            base + detail["overlay_url"], headers={"Range": "bytes=10-19"}))
+        assert ranged.status == 206 and ranged.read() == bytes(range(10, 20))
+        assert ranged.headers["Content-Range"] == "bytes 10-19/1024"
+
+        for bad in ("/walks/job/../../etc", "/walks/job/nope", "/walks/media/x/clip.mkv"):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(base + bad)
+            assert err.value.code == 404
+    finally:
+        preview.close()
+
+
+def test_manual_trigger_never_records_by_itself(settings_factory):
+    from gaitedge.trigger import ManualTrigger, make_trigger
+
+    trigger = make_trigger(settings_factory(trigger__mode="manual"), 60.0)
+    assert isinstance(trigger, ManualTrigger)
+    frame = np.full((360, 640, 3), 0, np.uint8)
+    for i in range(600):   # ten seconds of a scene that changes every frame
+        frame[:] = (i * 37) % 255
+        assert trigger.feed(frame, i / 60).kind == "idle"
+    assert trigger.flush() is None
+
+
+def test_recording_status_says_whether_and_why_not(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory(trigger__mode="manual"))
+    assert agent.recording_status()["now"] == "camera off"
+    agent._camera_running = True
+    status = agent.recording_status()
+    assert status["now"] == "off" and status["enabled"] is False and status["mode"] == "manual"
+
+    agent = Agent(settings_factory())
+    agent._camera_running = True
+    assert agent.recording_status()["now"] == "watching"
+    agent._paused_for_disk = True
+    assert agent.recording_status()["now"] == "paused"
+    agent._clip_started = _time.monotonic() - 3
+    status = agent.recording_status()
+    assert status["now"] == "recording" and status["recording_s"] >= 3
+    assert "recording_status" in agent._live_status()

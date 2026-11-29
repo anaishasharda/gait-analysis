@@ -11,6 +11,8 @@ camera:
   height: 720                 #   1080p at 60 fps is more than it can keep up with
   fps: 60                     # 60 is needed for step-to-step timing
   rotate: 0
+  sensor_mode: auto           # auto: 720p is a centre crop (~2/3 of the view) up to 120 fps
+                              # full: the whole wide lens, up to ~56 fps (set fps: 50)
 
 trigger:
   mode: motion                # motion | manual | continuous
@@ -51,5 +53,6 @@ preview:
   enabled: true
   host: 127.0.0.1
   port: 8080
+  allow_remote_changes: false # calibration (/calibrate) only from the device itself
 
 analysis_overrides: {}

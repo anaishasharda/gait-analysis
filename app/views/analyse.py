@@ -203,8 +203,8 @@ def _camera_step(cfg: Config, setup, locked: bool) -> None:
             top = st.columns([4, 1], vertical_alignment="center")
             with top[0]:
                 ui.step(1, "Camera setup", state="done",
-                        hint=f"The camera view covers {setup.coverage_m:.2f} m of floor "
-                             "along the walking line, so walking speed will be shown.")
+                        hint=f"{setup.describe()[0].upper()}{setup.describe()[1:]}, so "
+                             "walking speed will be shown.")
             with top[1]:
                 ui.nav_button("Change", "Camera setup", key="analyse_change_setup",
                               icon=":material/edit:", disabled=locked)

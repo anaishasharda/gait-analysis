@@ -50,3 +50,6 @@ models/*.task
 *.swp
 .DS_Store
 Thumbs.db
+
+gaitedge-data/
+edge/config/edge.laptop.yaml

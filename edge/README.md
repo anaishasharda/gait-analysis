@@ -93,6 +93,8 @@ camera really delivers the frame rate set, the server, and the benchmark.
 | `process FILE [--out DIR]` | analyse any video now; writes `result.json` and `overlay.mp4` |
 | `status` | queue, disk use, last benchmark |
 | `doctor` | check the install end to end |
+| `checkerboard --out board.png` | a board to print for lens calibration |
+| `lens-calibrate [--video F]` | measure a wide lens (service stopped); or use `/calibrate` |
 
 ## How it behaves
 
@@ -150,6 +152,75 @@ It encodes a few frames a second, and only while someone is watching.
   where people are filmed.
 * `preview.enabled: false` turns it off.
 
+**Walks** (`/walks`, linked from the live view) shows what the device holds
+and what it found, refreshed every few seconds and read straight from the
+on-disk queue:
+
+* queue counts, the walk being analysed with elapsed vs. expected time, the
+  analysis backlog (from this device's own measured speed), storage against
+  the allowance, and CPU temperature;
+* every stored walk: when, state, length, dropped frames, headline, quality,
+  valid strides, speed, cadence, analysis time;
+* one walk in detail: the measure cards, recording feedback with fixes,
+  flags, why measures are missing, history, files, the analysis log and the
+  annotated replay (the replay only on the device itself or through a tunnel,
+  as it shows a person);
+* clips discarded since the service started because no gait was measured.
+
+## Calibrating a hallway
+
+Two separate things, both done on site from the live view's **calibrate**
+page (`http://127.0.0.1:8080/calibrate`, on the Pi's screen), with the
+service running. Both are saved in the storage folder (`lens.json`,
+`floor.json`) and apply from the next walk, without a restart. `doctor` and
+`status` show what is in use.
+
+**1. Lens correction (wide-angle cameras only).** A wide lens such as the
+Camera Module 3 Wide (102 degrees across) bends straight lines and shrinks
+things near the edges of the picture. Timing measures do not care; speed,
+step lengths and body proportions do. On a simulated 100-degree lens a
+walk's speed read **26% high** with the coverage-length method, and correct
+after lens correction (`tests/test_lens_floor.py`; the real figure depends on
+the lens, so measure yours).
+
+* Open `calibrate`, print the checkerboard linked there at 100%, glue it
+  flat to card. Its printed size does not matter.
+* Press **Start** (recording pauses), hold the board up and move it slowly
+  through the whole picture: the four corners, along every edge, near and
+  far, tilted. The page says which areas are still missing. Press **Finish**.
+* It fits two lens models and keeps the one that best predicts boards it was
+  *not* fitted to, and reports that error (under 1 px is good). Lines that
+  bowed before are shown straight after. A clearly bad fit is not saved.
+* Once per camera; it survives moving the camera, but not changing the
+  camera's resolution or mode. Correction is applied to the tracked
+  landmarks, not the video, so it costs nothing per walk and recordings stay
+  as captured; the annotated replay maps the skeleton back onto the picture.
+* Without the service: `sudo systemctl stop gaitedge`, then
+  `gaitedge lens-calibrate` (prints the same guidance), or record the board
+  and run `gaitedge lens-calibrate --video board.mp4`.
+
+**2. Floor marks.** The coverage length is one scale, right only on the taped
+line; someone 30 cm off it, 2 m from the camera, reads 15% slow. Four marks
+fix the whole floor plane, and speed is then taken from the feet wherever
+they are in the marked area.
+
+* Tape a rectangle on the walking path: as long as the picture shows, as
+  deep as the strip people walk in. Measure length, depth and (optional,
+  catches a rectangle that is not square) one diagonal.
+* On the page, click the tape in order A near-left, B near-right, C
+  far-right, D far-left; enter the sizes; save. Marks in the wrong order,
+  crossed, or not a rectangle are refused with the reason.
+* Check the 0.5 m grid drawn back onto the picture: it should lie on the
+  floor, through the tape, parallel to the hallway.
+* Re-mark after moving or knocking the camera. Do the lens first on a wide
+  camera; if the lens is recalibrated later, the floor marks are corrected
+  automatically.
+
+Order of preference for speed: floor marks, then `processing.coverage_m`,
+then none. Each result records which was used (`processing.geometry`).
+Changes from other computers are refused unless
+`preview.allow_remote_changes: true`.
+
 ## Upload API (what the server must implement)
 
 Full contract in `gaitedge/uploader.py`; an executable reference in
@@ -186,6 +257,13 @@ The `file` backend replays a recording with its real timestamps, so the whole
 loop — trigger, recorder, queue, analysis, upload — runs on any computer.
 
 ## Not verified yet
+
+* **Lens and floor calibration on real hardware.** Tested against simulated
+  cameras with known geometry (lens recovered to ~0.1 px typical, floor
+  distances to 5 mm) and the page end to end, but not yet with a real
+  Camera Module 3 Wide or a real hallway. Do it once and compare a walked,
+  measured distance before relying on it. The full-view sensor mode of that
+  camera is believed to top out near 56 fps; `doctor` shows what you get.
 
 * **Live camera recording on the Pi.** `install_pi.sh` and `bench` have run
   on a Pi 5; the `picamera2` capture path and the systemd service have not

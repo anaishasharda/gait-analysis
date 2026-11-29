@@ -33,6 +33,7 @@ def run_checks(settings: Settings) -> bool:
     check("camera frame rate", lambda: _camera(settings))
     if settings["upload.server_url"]:
         check("server", lambda: _server(settings))
+    check("calibration", lambda: _calibration(settings))
     check("benchmark", lambda: _bench(settings))
 
     for ok, name, detail in results:
@@ -93,6 +94,27 @@ def _face_models(settings: Settings) -> str:
 
     load_models(settings.analysis_config(), settings.root)   # downloads on first use
     return "face detector and recogniser loaded"
+
+
+def _calibration(settings: Settings) -> str:
+    """Fails only on a calibration that cannot be used; missing ones are reported."""
+    from . import geometry
+
+    status = geometry.describe(settings)
+    for key in ("lens", "floor"):
+        if str(status[key]).startswith("unreadable"):
+            raise RuntimeError(f"{key}: {status[key]}")
+    floor, lens = geometry.load_floor(settings), geometry.load_lens(settings)
+    w, h = int(settings["camera.width"]), int(settings["camera.height"])
+    if lens is not None:
+        lens.scaled_to(w, h)                      # a lens for another picture shape
+    if floor is not None:
+        floor.calibration_for(w, h, lens=lens)    # marks that no longer fit
+    speed = (f"speed from {status['floor']}" if floor else
+             f"speed from coverage length {status['coverage_m']} m (taped line only; "
+             "mark the floor at /calibrate for hallways)" if status["coverage_m"] else
+             "no speed: mark the floor at http://127.0.0.1:8080/calibrate")
+    return f"lens {status['lens']}; {speed}"
 
 
 def _camera(settings: Settings) -> str:

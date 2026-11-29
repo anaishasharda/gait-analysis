@@ -78,6 +78,20 @@ class Picamera2Source(FrameSource):
         self.fps = float(settings["camera.fps"])
         frame_us = int(round(1_000_000 / self.fps))
         self._cam = Picamera2()
+        extra = {}
+        if settings["camera.sensor_mode"] == "full":
+            # The mode reading the most of the sensor at this frame rate: the
+            # whole sensor, 2x2 binned (2304x1296 at up to ~56 fps on a
+            # Camera Module 3), scaled down to the output size by the ISP.
+            modes = [m for m in self._cam.sensor_modes if m.get("fps", 0) >= self.fps]
+            if not modes:
+                raise CameraError(
+                    f"no sensor mode reaches {self.fps:g} fps with the full view; "
+                    "lower camera.fps or set camera.sensor_mode: auto")
+            # Widest view first (the sensor area the mode reads), then detail.
+            mode = max(modes, key=lambda m: (m["crop_limits"][2] * m["crop_limits"][3],
+                                             m["size"][0] * m["size"][1]))
+            extra["sensor"] = {"output_size": mode["size"], "bit_depth": mode["bit_depth"]}
         config = self._cam.create_video_configuration(
             # "RGB888" in libcamera is BGR byte order in memory: what OpenCV
             # and the recorder expect, with no conversion.
@@ -86,6 +100,7 @@ class Picamera2Source(FrameSource):
             # in dim light, which is a frame-rate drop by another name.
             controls={"FrameDurationLimits": (frame_us, frame_us)},
             buffer_count=6,
+            **extra,
         )
         self._cam.configure(config)
         self._cam.start()

@@ -127,8 +127,27 @@ class ContinuousTrigger:
         return TriggerEvent("stop", [], "camera stopped") if self._start else None
 
 
+class ManualTrigger:
+    """Never starts a clip by itself: the camera keeps running for the live
+    view and calibration, and queued walks are still analysed and uploaded,
+    but nothing new is recorded unless asked for (`gaitedge record`)."""
+
+    last_moving_frac = None
+
+    def __init__(self, settings=None, fps: float = 0.0):
+        pass
+
+    def feed(self, image, t) -> TriggerEvent:
+        return TriggerEvent("idle", [])
+
+    def flush(self) -> Optional[TriggerEvent]:
+        return None
+
+
 def make_trigger(settings, fps: float):
     mode = settings["trigger.mode"]
     if mode == "continuous":
         return ContinuousTrigger(settings, fps)
+    if mode == "manual":
+        return ManualTrigger(settings, fps)
     return MotionTrigger(settings, fps)

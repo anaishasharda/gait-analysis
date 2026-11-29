@@ -42,6 +42,11 @@ DEFAULTS: dict[str, Any] = {
         "height": 720,
         "fps": 60,
         "rotate": 0,             # 0/90/180/270, for a camera mounted on its side
+        # picamera2: which sensor mode feeds the picture. auto lets libcamera
+        # pick from the output size, which for 720p on a Camera Module 3 is a
+        # centre crop (~2/3 of the field of view, up to 120 fps); full uses the
+        # whole sensor, binned (the lens's full width, up to ~56 fps).
+        "sensor_mode": "auto",
         "realtime": True,        # file: replay at recorded speed
     },
     "trigger": {
@@ -107,6 +112,9 @@ DEFAULTS: dict[str, Any] = {
         "port": 8080,
         "fps": 8,                # frames a second sent to the view
         "width": 960,            # the view is downscaled to this
+        # Calibration (/calibrate) can only be changed from the device itself
+        # unless this is true -- matters when host is opened to the network.
+        "allow_remote_changes": False,
     },
     "analysis_overrides": {},
 }
@@ -213,6 +221,8 @@ def _validate(data: dict) -> None:
         problems.append("processing.identity must be faces, walk or off")
     if data["record"]["codec"] not in ("h264", "mjpeg"):
         problems.append("record.codec must be h264 or mjpeg")
+    if data["camera"]["sensor_mode"] not in ("auto", "full"):
+        problems.append("camera.sensor_mode must be auto or full")
     if data["camera"]["rotate"] not in (0, 90, 180, 270):
         problems.append("camera.rotate must be 0, 90, 180 or 270")
     if problems:

@@ -118,7 +118,7 @@ def render_overlay_video(
     """
     section = cfg.section("reporting.overlay")
     info = extraction.info
-    series = extraction.series
+    series = _as_pictured(extraction)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -181,6 +181,25 @@ def render_overlay_video(
 # --------------------------------------------------------------------------
 # drawing
 # --------------------------------------------------------------------------
+def _as_pictured(extraction):
+    """The tracked points where they appear in the video itself.
+
+    With lens correction the analysis works in a distortion-free picture, but
+    the replay shows the real one, so the points are bent back through the
+    lens to sit on the body they were tracked from.
+    """
+    from dataclasses import replace
+
+    series, lens = extraction.series, getattr(extraction, "lens", None)
+    if lens is None:
+        return series
+    w, h = series.video.width, series.video.height
+    n, k, _ = series.xy.shape
+    flat = series.xy.reshape(-1, 2) * (1.0, -1.0) + (0.0, h)       # y up -> y down
+    pictured = lens.distort_px(flat, w, h) * (1.0, -1.0) + (0.0, h)
+    return replace(series, xy=pictured.reshape(n, k, 2))
+
+
 def _draw_frame(frame, series, index, scale, events_by_frame, cycle_spans,
                 analysis, info) -> None:
     height = frame.shape[0]

@@ -35,26 +35,23 @@ UNASSIGNED = "unassigned"
 def analyse_file(settings: Settings, video: Path, out_dir: Path, *,
                  make_overlay: bool = True, progress=None) -> dict:
     """Analyse ``video`` and write ``result.json`` (and ``overlay.mp4``)."""
-    from gaitscreen.calibration.setup import CameraSetup
     from gaitscreen.io import video as video_io
     from gaitscreen.pipeline import analyse_video
+
+    from . import geometry
 
     cfg = settings.analysis_config()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    calibration = None
-    coverage = settings["processing.coverage_m"]
-    if coverage:
-        info = video_io.probe(video, cfg)
-        setup = CameraSetup(float(coverage), f"device-{settings.device_id}", "")
-        calibration = setup.calibration_for(info.width, info.height)
+    info = video_io.probe(video, cfg)
+    calibration, lens, geometry_report = geometry.for_video(settings, info.width, info.height)
 
     started = time.time()
     result = analyse_video(
         video, cfg, user_id=UNASSIGNED, calibration=calibration,
         project_root=settings.root, progress=progress,
-        check_camera_motion=True,
+        check_camera_motion=True, lens=lens,
     )
     analysis_s = time.time() - started
 
@@ -65,7 +62,8 @@ def analyse_file(settings: Settings, video: Path, out_dir: Path, *,
     payload["processing"] = {
         "where": "device",
         "seconds": round(analysis_s, 1),
-        "coverage_m": coverage,
+        "coverage_m": settings["processing.coverage_m"],
+        "geometry": geometry_report,
     }
 
     if make_overlay and payload["summary"]["is_walk"]:

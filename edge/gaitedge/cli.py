@@ -6,6 +6,10 @@
     python -m gaitedge process walk.mp4          # analyse a file now, print the result
     python -m gaitedge status                    # queue, disk, last benchmark
     python -m gaitedge doctor                    # check the install end to end
+    python -m gaitedge checkerboard --out b.png  # a board to print for lens-calibrate
+    python -m gaitedge lens-calibrate [--video F] # measure a wide lens's distortion
+
+Floor marks are set in the live view, at http://127.0.0.1:8080/calibrate.
 
 Every command takes ``--config /etc/gaitedge/edge.yaml``.
 """
@@ -72,7 +76,7 @@ def cmd_record(args) -> int:
 
 
 def cmd_status(args) -> int:
-    from . import bench
+    from . import bench, geometry
     from .spool import Spool
 
     s = _settings(args)
@@ -82,7 +86,100 @@ def cmd_status(args) -> int:
         "queue": spool.counts(),
         "disk_used_gb": round(spool.disk_used_gb(), 2),
         "last_benchmark": (bench.load_latest(s) or {}).get("recommendation"),
+        "calibration": geometry.describe(s),
     }, indent=2))
+    return 0
+
+
+def cmd_checkerboard(args) -> int:
+    from .lens_session import checkerboard_png
+
+    checkerboard_png(args.out)
+    print(f"wrote {args.out}: print on A4 at 100% (no 'fit to page'), glue flat to card")
+    return 0
+
+
+def cmd_lens_calibrate(args) -> int:
+    """Measure the lens from a checkerboard: live from the camera, or from a video."""
+    import time
+
+    from gaitscreen.calibration.lens import GOOD_RMS_PX
+
+    from . import geometry
+    from .camera import CameraError, open_source
+    from .lens_session import LensSession
+
+    s = _settings(args)
+    pattern = tuple(int(v) for v in args.pattern.lower().split("x"))
+    if args.video:
+        import cv2
+
+        cap = cv2.VideoCapture(args.video)
+        if not cap.isOpened():
+            print(f"cannot open {args.video}")
+            return 1
+
+        def frames():
+            while True:
+                ok, image = cap.read()
+                if not ok:
+                    return
+                yield image
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    else:
+        try:
+            source = open_source(s)
+        except CameraError as exc:
+            print(f"{exc}\nIs the service using the camera? Stop it first "
+                  "(sudo systemctl stop gaitedge), or use the live view's /calibrate page "
+                  "instead, which works while the service runs.")
+            return 1
+        width, height = source.width, source.height
+
+        def frames():
+            try:
+                for image, _ in source.frames():
+                    yield image
+            finally:
+                source.close()
+        print("Hold the checkerboard up to the camera and move it slowly through the "
+              "whole picture: corners, edges, near and far, tilted. Ctrl+C when told it "
+              f"has enough (or after {args.seconds:.0f} s).")
+
+    session = LensSession(width, height, pattern)
+    started, last_report = time.monotonic(), ""
+    try:
+        for image in frames():
+            session.offer(image)
+            if args.video:
+                time.sleep(0.03)            # let the detector keep up with a file
+            status = session.status()
+            report = f"{status['views']} views, {status['coverage']:.0%} covered. {status['hint']}"
+            if report != last_report:
+                print(report, flush=True)
+                last_report = report
+            if not args.video and time.monotonic() - started > args.seconds:
+                break
+            if status["views"] >= 30:
+                break
+    except KeyboardInterrupt:
+        pass
+    try:
+        model, problems, (before, after) = session.finish()
+    except Exception as exc:  # noqa: BLE001
+        print(f"not calibrated: {exc}")
+        return 1
+    print(f"lens: {model.describe()}")
+    print(f"straight lines bowed {before:.1f} px before correction, {after:.2f} px after")
+    for problem in problems:
+        print(f"! {problem}")
+    if model.error_px > 2 * GOOD_RMS_PX and not args.force:
+        print("not saved: the fit is too loose to improve anything (use --force to keep it)")
+        return 1
+    path = model.save(args.out or geometry.lens_path(s))
+    print(f"saved {path}; used for every walk from now on. Re-mark the floor only if "
+          "you have not yet: existing marks are corrected automatically.")
     return 0
 
 
@@ -126,6 +223,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("doctor", help="check the install end to end")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("checkerboard", help="write a printable checkerboard for lens-calibrate")
+    p.add_argument("--out", default="checkerboard.png")
+    p.set_defaults(func=cmd_checkerboard)
+
+    p = sub.add_parser("lens-calibrate", help="measure the lens's distortion (wide cameras)")
+    p.add_argument("--video", default=None,
+                   help="a recording of the board instead of the live camera")
+    p.add_argument("--seconds", type=float, default=120.0, help="live: give up after this")
+    p.add_argument("--pattern", default="9x6",
+                   help="inner corners, columns x rows (9x6 for the printed board)")
+    p.add_argument("--out", default=None, help="where to save (default: storage/lens.json)")
+    p.add_argument("--force", action="store_true", help="save even a poor fit")
+    p.set_defaults(func=cmd_lens_calibrate)
     return parser
 
 

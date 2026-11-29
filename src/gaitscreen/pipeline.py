@@ -19,6 +19,7 @@ from typing import Optional
 
 import pandas as pd
 
+from .calibration.lens import LensModel
 from .calibration.model import Calibration
 from .calibration.verify import CalibrationCheck
 from .calibration import verify as calibration_verify
@@ -57,6 +58,9 @@ class Extraction:
     gap_summary: dict[str, int]
     subject_px_height: float
     view: Optional[ViewClassification] = None
+    # Lens model the landmarks were corrected with, if any. ``raw`` stays as
+    # the camera saw it (and as archived); ``series`` is corrected.
+    lens: Optional["LensModel"] = None
 
     @property
     def warnings(self) -> list[str]:
@@ -88,6 +92,7 @@ def extract_session(
     project_root: str | Path = ".",
     progress: Optional[callable] = None,
     check_camera_motion: bool = True,
+    lens: Optional["LensModel"] = None,
 ) -> Extraction:
     """Run stage 1 over one video file.
 
@@ -110,7 +115,7 @@ def extract_session(
             note="camera-motion check skipped",
         )
 
-    return extraction_from_raw(raw, cfg, motion=motion, calibration=calibration)
+    return extraction_from_raw(raw, cfg, motion=motion, calibration=calibration, lens=lens)
 
 
 def extraction_from_raw(
@@ -119,6 +124,7 @@ def extraction_from_raw(
     *,
     motion: Optional[CameraMotion] = None,
     calibration: Optional[Calibration] = None,
+    lens: Optional["LensModel"] = None,
 ) -> Extraction:
     """Everything in stage 1 after pose estimation.
 
@@ -133,7 +139,10 @@ def extraction_from_raw(
             note="camera-motion check skipped",
         )
 
-    series = to_pixels(raw, cfg)
+    # Lens correction goes on the landmarks before anything is measured from
+    # them; the raw archive keeps what the camera actually recorded, so a
+    # better lens model later can be applied to old sessions.
+    series = to_pixels(lens.undistort_raw(raw) if lens is not None else raw, cfg)
     series, gap_summary = resample.fill_short_gaps(series, cfg)
     series = filters.smooth_series(series, cfg)
     segments = resample.analysis_segments(series, cfg)
@@ -158,6 +167,7 @@ def extraction_from_raw(
         gap_summary=gap_summary,
         subject_px_height=subject_pixel_height(series),
         view=view,
+        lens=lens,
     )
 
 
@@ -210,6 +220,7 @@ def analyse_video(
     project_root: str | Path = ".",
     progress: Optional[callable] = None,
     check_camera_motion: bool = True,
+    lens: Optional["LensModel"] = None,
 ) -> SessionResult:
     """Run the whole pipeline over one video.
 
@@ -220,7 +231,7 @@ def analyse_video(
     """
     extraction = extract_session(
         video_path, cfg, calibration=calibration, project_root=project_root,
-        progress=progress, check_camera_motion=check_camera_motion,
+        progress=progress, check_camera_motion=check_camera_motion, lens=lens,
     )
     return analyse_extraction(
         extraction, cfg, user_id=user_id, session_date=session_date,

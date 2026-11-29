@@ -21,8 +21,9 @@ from app.shared import (PROJECT_ROOT, VIDEO_TYPES, current_setup, open_repositor
                         save_upload)
 from gaitscreen.calibration.interactive import grab_frame
 from gaitscreen.calibration.model import CalibrationError
+from gaitscreen.calibration.floor import FloorSetup
 from gaitscreen.calibration.setup import (MAX_COVERAGE_M, MIN_COVERAGE_M,
-                                          save_setup)
+                                          save_floor_setup, save_setup)
 from gaitscreen.config import Config
 from gaitscreen.pipeline import extract_session
 
@@ -82,9 +83,13 @@ def render(cfg: Config) -> None:
                      "tape, in metres, and enter it below.")
 
     _entry_form(cfg, setup)
+    _floor_marks(cfg, setup)
     _frame_check(cfg, setup)
     _accuracy_notes()
-    _other_methods(cfg)
+    # The reference-video methods reach the same result the long way round;
+    # useful when testing a setup, noise on a first look at the page.
+    if st.session_state.get("show_technical", False):
+        _other_methods(cfg)
 
 
 # --------------------------------------------------------------------------
@@ -112,6 +117,14 @@ def _status(setup) -> None:
         )
         return
     saved = _pretty_date(setup.created_at)
+    if setup.floor is not None:
+        ui.tiles([
+            ui.tile("Floor marks", f"{setup.floor.length_m:g} x {setup.floor.depth_m:g}",
+                    unit="m", sub="speed measured anywhere in the marked area",
+                    tone="accent"),
+            ui.tile("Saved", saved or "—", sub="applies to every walk analysed"),
+        ])
+        return
     ui.tiles([
         ui.tile("Camera view covers", f"{setup.coverage_m:.2f}", unit="m",
                 sub="of floor, along the walking line", tone="accent"),
@@ -129,7 +142,7 @@ def _entry_form(cfg: Config, setup) -> None:
             coverage = st.number_input(
                 "Floor length the camera sees (metres)",
                 min_value=MIN_COVERAGE_M, max_value=MAX_COVERAGE_M,
-                value=float(setup.coverage_m) if setup else 4.0,
+                value=float(setup.coverage_m) if setup and setup.coverage_m else 4.0,
                 step=0.05, format="%.2f",
                 help="The distance between the two tape marks at the left and right "
                      "edges of the picture, measured along the walking line.",
@@ -156,23 +169,122 @@ def _save(cfg: Config, coverage: float, note) -> None:
         return
     # Redraw from the top so the status tiles show the setup just saved; the
     # confirmation is carried across the rerun and shown once.
-    st.session_state["setup_flash"] = setup.coverage_m
+    st.session_state["setup_flash"] = setup.describe()
     st.rerun()
 
 
 def _flash() -> None:
-    coverage = st.session_state.pop("setup_flash", None)
-    if coverage is None:
+    described = st.session_state.pop("setup_flash", None)
+    if described is None:
         return
-    st.toast(f"Camera setup saved: {coverage:.2f} m", icon="✅")
+    st.toast("Camera setup saved", icon="✅")
     with st.container(border=True):
         st.success(
-            f"Saved. The camera view covers **{coverage:.2f} m** of floor. Every "
-            "walk analysed from now on will include walking speed."
+            f"Saved: {described}. Every walk analysed from now on will include "
+            "walking speed."
         )
         ui.nav_button("Continue to Analyse a walk", "Analyse a walk",
                       key="setup_to_analyse", primary=True,
                       icon=":material/arrow_forward:")
+
+
+#: Where the four marks start on a new picture: a plausible floor rectangle.
+_DEFAULT_MARKS = ((0.25, 0.80), (0.75, 0.80), (0.68, 0.62), (0.32, 0.62))
+
+
+def _floor_marks(cfg: Config, setup) -> None:
+    """Four tape marks at the corners of a floor rectangle: speed anywhere in it.
+
+    Better than the coverage length wherever people do not keep to one line,
+    which is every hallway. Points are placed with sliders over a picture from
+    the camera; the 0.5 m grid drawn back onto it is the check that they are
+    right, so it updates as they move.
+    """
+    with st.expander("Hallway: four floor marks (more accurate, recommended where "
+                     "people do not walk on one line)", icon=":material/grid_on:",
+                     expanded=bool(setup and setup.floor)):
+        st.markdown(
+            "Put four pieces of tape on the floor at the corners of a rectangle on the "
+            "walking path: as long along the walk as the picture shows, as deep as the "
+            "strip people walk in. Measure its length and depth (and, to check it is "
+            "truly rectangular, one diagonal). Then upload a photo or short clip from "
+            "the camera position and place **A** near-left, **B** near-right, **C** "
+            "far-right, **D** far-left on the tape (near = closer to the camera)."
+        )
+        uploaded = st.file_uploader("Photo or video from the camera position",
+                                    key="floor_frame",
+                                    type=["jpg", "jpeg", "png", *VIDEO_TYPES])
+        if uploaded is None:
+            return
+        frame = _load_frame(uploaded)
+        if frame is None:
+            st.warning("Could not read a picture from that file.")
+            return
+        height, width = frame.shape[:2]
+
+        sizes = st.columns(3)
+        with sizes[0]:
+            length = st.number_input("Length A-B (m)", 1.0, 30.0, 3.0, 0.05, format="%.2f")
+        with sizes[1]:
+            depth = st.number_input("Depth A-D (m)", 0.3, 30.0, 1.2, 0.05, format="%.2f")
+        with sizes[2]:
+            diagonal = st.number_input("Diagonal A-C (m, optional; 0 = not measured)",
+                                       0.0, 45.0, 0.0, 0.05, format="%.2f")
+
+        marks = []
+        columns = st.columns(4)
+        for label, (fx, fy), column in zip("ABCD", _DEFAULT_MARKS, columns):
+            with column:
+                x = st.slider(f"{label}: across", 0, width - 1, int(fx * width),
+                              key=f"floor_{label}_x")
+                y = st.slider(f"{label}: down", 0, height - 1, int(fy * height),
+                              key=f"floor_{label}_y")
+                marks.append((x, y))
+
+        try:
+            floor = FloorSetup.from_pixels(marks, width, height, length_m=length,
+                                           depth_m=depth, diagonal_m=diagonal or None)
+            lines = floor.grid_lines(width, height, step_m=0.5)
+            problem = None
+        except CalibrationError as exc:
+            floor, lines, problem = None, [], str(exc)
+        st.image(_draw_marks(frame, marks, lines), width="stretch",
+                 caption="The 0.5 m grid should lie flat on the floor, through the tape "
+                         "and parallel to the hallway. Move the marks until it does.")
+        if problem:
+            st.error(problem)
+            return
+        for note in filter(None, floor.notes.split("; ")):
+            st.caption(f":orange[{note}]")
+        if st.button("Save floor marks as the camera setup", type="primary",
+                     icon=":material/save:", key="save_floor"):
+            try:
+                saved = save_floor_setup(open_repository(cfg), floor)
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not save the floor marks: {exc}")
+                return
+            st.session_state["setup_flash"] = saved.describe()
+            st.rerun()
+
+
+def _draw_marks(frame, marks, lines):
+    import cv2
+    import numpy as np
+
+    image = np.array(frame).copy()
+    thick = max(2, image.shape[1] // 600)
+    for line in lines:
+        pts = line[np.isfinite(line).all(axis=1)].round().astype(np.int32)
+        if len(pts) > 1:
+            cv2.polylines(image, [pts], False, (255, 209, 102), thick, cv2.LINE_AA)
+    pts = np.array(marks, np.int32)
+    cv2.polylines(image, [pts], True, (11, 110, 99), thick + 1, cv2.LINE_AA)
+    scale = max(0.6, image.shape[1] / 1400)
+    for label, (x, y) in zip("ABCD", marks):
+        cv2.circle(image, (int(x), int(y)), 4 * thick, (232, 80, 61), -1, cv2.LINE_AA)
+        cv2.putText(image, label, (int(x) + 6 * thick, int(y) - 6 * thick),
+                    cv2.FONT_HERSHEY_SIMPLEX, scale, (232, 80, 61), 2, cv2.LINE_AA)
+    return image
 
 
 def _frame_check(cfg: Config, setup) -> None:
@@ -197,7 +309,7 @@ def _frame_check(cfg: Config, setup) -> None:
         height = frame.shape[0]
         line = st.slider("Walking line position (from the top of the picture)",
                          0, height - 1, int(height * 0.85))
-        coverage = setup.coverage_m if setup else None
+        coverage = setup.coverage_m if setup and setup.coverage_m else None
         st.image(_draw_span(frame, line, coverage), width="stretch")
 
 
