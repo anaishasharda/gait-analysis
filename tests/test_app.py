@@ -14,7 +14,7 @@ pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
 APP = Path(__file__).resolve().parents[1] / "app" / "main.py"
-PAGES = ["Trends", "Analyse a walk", "Camera setup", "Limitations"]
+PAGES = ["Trends", "Analyse a walk", "People", "Camera setup", "Limitations"]
 
 
 def _boot() -> AppTest:

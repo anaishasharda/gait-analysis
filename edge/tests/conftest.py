@@ -9,7 +9,7 @@ for path in (EDGE, REPO / "src", REPO / "tools", EDGE / "tools"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-SAMPLE = REPO / "app" / "samples" / "vishal_normal_95spm.mp4"
+SAMPLE = REPO / "app" / "samples" / "sample_comfortable_pace.mp4"
 
 
 @pytest.fixture
