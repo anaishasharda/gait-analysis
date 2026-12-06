@@ -550,3 +550,78 @@ def test_recording_status_says_whether_and_why_not(settings_factory):
     status = agent.recording_status()
     assert status["now"] == "recording" and status["recording_s"] >= 3
     assert "recording_status" in agent._live_status()
+
+
+def test_people_page_groups_walks_by_face_and_keeps_faces_local(settings_factory):
+    import urllib.request
+    from types import SimpleNamespace
+
+    from gaitedge import people_page
+    from gaitedge.agent import Agent
+    from gaitedge.preview import Preview
+
+    rng = np.random.default_rng(1)
+    people = [rng.normal(size=128) for _ in range(2)]
+
+    def faces_of(person, n=4):
+        out = []
+        for _ in range(n):
+            v = people[person] + rng.normal(scale=0.35, size=128)
+            out.append({"embedding": (v / np.linalg.norm(v)).round(5).tolist(),
+                        "score": 0.9, "size_px": 60, "t": 1.0})
+        return out
+
+    agent = Agent(settings_factory())
+    plan = [0, 0, 1, 0, 1, None]       # who walked; None = no face found
+    for who in plan:
+        job = agent.spool.new_job("test-device", duration_s=20.0)
+        (job.dir / "result.json").write_text(json.dumps({
+            "summary": {"is_walk": True, "headline": "walk", "tone": "good"},
+            "metrics": {"gait_speed_mps": 1.0},
+            "identity": {"faces": faces_of(who) if who is not None else []}}))
+        agent.spool.move(job, "done", "analysed on device")
+    broken = agent.spool.new_job("test-device")
+    (broken.dir / "result.json").write_text("")          # cut short by a power cut
+    agent.spool.move(broken, "done", "analysed on device")
+
+    get, prefix = people_page.routes(agent)
+    preview = Preview(port=0, get_routes=get, prefix_routes=prefix)
+    base = f"http://127.0.0.1:{preview.port}"
+    try:
+        assert b"People" in urllib.request.urlopen(base + "/people").read()
+        data = json.loads(urllib.request.urlopen(base + "/people/api/groups?strict=0.5").read())
+        assert data["walks_total"] == 6 and data["walks_with_faces"] == 5
+        assert sorted(g["size"] for g in data["groups"]) == [2, 3]
+        assert len(data["without_faces"]) == 1
+        assert "embeddings" not in data["groups"][0]["walks"][0]
+        # Out-of-range strictness is clamped, not an error.
+        assert json.loads(urllib.request.urlopen(
+            base + "/people/api/groups?strict=9").read())["strict"] == people_page.MAX_STRICT
+    finally:
+        preview.close()
+
+    page = prefix["/people/api/"].__self__
+    remote = SimpleNamespace(rest="groups", query={}, headers={}, local=False)
+    assert page.api(remote)[0] == 403
+    remote.rest = "x/0.jpg"
+    assert page.face(remote)[0] == 403
+
+
+def test_people_pictures_are_made_ahead_once(settings_factory):
+    from gaitedge import people_page
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory())
+    for _ in range(2):
+        job = agent.spool.new_job("test-device", duration_s=20.0)
+        v = np.ones(128) / np.sqrt(128)
+        (job.dir / "result.json").write_text(json.dumps({"summary": {}, "identity": {
+            "faces": [{"embedding": v.tolist(), "score": 0.9, "size_px": 60, "t": 1.0}]}}))
+        agent.spool.move(job, "done", "analysed on device")
+    page = people_page.routes(agent)[1]["/people/face/"].__self__
+    todo = page._missing_main_pictures()
+    assert len(todo) == 2 and todo[0].name > todo[1].name        # newest first
+    # No clip to cut from: marked not found, so it is never tried again.
+    assert page._ensure_thumb(todo[0], 0) is None
+    assert (todo[0] / "faces" / "face_0.none").exists()
+    assert page._missing_main_pictures() == [todo[1]]

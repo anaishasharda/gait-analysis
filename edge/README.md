@@ -167,6 +167,24 @@ on-disk queue:
   as it shows a person);
 * clips discarded since the service started because no gait was measured.
 
+**People** (`/people`) groups the stored walks by face, so all the walks of
+one person can be seen together: a face picture per group, how many walks and
+when, and each walk's result with its annotated replay playing in place.
+
+* Groups are suggestions, worked out afresh from the face embeddings already
+  in each `result.json` (walks whose faces are, on average, at least as alike
+  as the slider on the page). Nobody is named and no list of people is kept,
+  so this does not change what the device holds about who walked.
+* On the pilot office data (292 walks with faces) faces separated people only
+  moderately: at the default 0.50 the largest groups were mostly one person
+  with some look-alikes mixed in. Raise the slider to split mixed groups,
+  lower it to join one person's split groups.
+* Face pictures are cut from the walk's clip at the moment the face was
+  found, shown only if that face matches the stored embedding, and cached in
+  the walk's folder (`faces/`), so they are deleted with the walk.
+* Faces are shown only on the device itself or through a tunnel, like the
+  replay. With `processing.identity: walk` or `off` new walks add no faces.
+
 ## Calibrating a hallway
 
 Two separate things, both done on site from the live view's **calibrate**

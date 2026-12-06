@@ -390,7 +390,7 @@ PAGE = r"""<!doctype html>
   code{background:var(--card2);padding:.1rem .35rem;border-radius:4px;font-size:.82rem}
 </style></head><body><main>
 <h1><span>Walks <span id="dev" class="muted" style="font-size:.9rem;font-weight:400"></span></span>
-  <a href="/">live view</a><a href="/calibrate">calibrate</a>
+  <a href="/">live view</a><a href="/people">people</a><a href="/calibrate">calibrate</a>
   <span id="updated" class="muted" style="margin-left:auto;font-size:.8rem;font-weight:400"></span></h1>
 
 <div class="card" id="recCard" hidden></div>

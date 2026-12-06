@@ -20,7 +20,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -55,6 +55,7 @@ PAGE = """<!doctype html>
     <span id="queue" class="muted"></span>
     <span id="last" class="muted"></span>
     <a href="/walks" style="margin-left:auto;color:#9fd3cb">walks</a>
+    <a href="/people" style="color:#9fd3cb">people</a>
     <a href="/calibrate" style="color:#9fd3cb">calibrate</a>
   </div>
   <div class="stage"><img id="feed" alt="live camera">
@@ -180,7 +181,8 @@ class Preview:
                     if path.startswith(prefix):
                         request = Request(path=path, rest=path[len(prefix):],
                                           headers=self.headers,
-                                          local=_is_local(self.client_address[0]))
+                                          local=_is_local(self.client_address[0]),
+                                          query=_query(self.path))
                         return self._send(*fn(request))
                 self._send(404, "text/plain", b"not found")
 
@@ -250,6 +252,13 @@ class Request:
     rest: str            # the path after the route's prefix
     headers: Any         # the request headers (e.g. Range, for video seeking)
     local: bool          # from the device itself, not the network
+    query: dict = field(default_factory=dict)   # ?a=1&b=2 -> {"a": "1", "b": "2"}
+
+
+def _query(raw_path: str) -> dict:
+    from urllib.parse import parse_qsl, urlsplit
+
+    return dict(parse_qsl(urlsplit(raw_path).query))
 
 
 def _is_local(address: str) -> bool:

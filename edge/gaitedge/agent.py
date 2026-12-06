@@ -118,12 +118,15 @@ class Agent:
         s = self.settings
         if not s["preview.enabled"]:
             return
-        from . import calibrate_page, walks_page
+        from . import calibrate_page, people_page, walks_page
         from .preview import Preview
 
         get_routes, post_routes = calibrate_page.routes(self)
         walks_get, walks_prefix = walks_page.routes(self)
+        people_get, people_prefix = people_page.routes(self)
         get_routes.update(walks_get)
+        get_routes.update(people_get)
+        walks_prefix.update(people_prefix)
         try:
             self._preview = Preview(host=str(s["preview.host"]), port=int(s["preview.port"]),
                                     fps=float(s["preview.fps"]), width=int(s["preview.width"]),
