@@ -74,42 +74,79 @@ def _download_model(url: str, destination: Path, *, label: str = "pose model (~3
     Downloading straight to the destination would leave a truncated file that
     looks valid if the process is interrupted -- and on a hosted deployment,
     something that breaks only on restart is the worst kind of failure.
+
+    A download is verified before it is installed, and retried once if the
+    verification fails: the byte count must match the response Content-Length
+    when one is sent, the file must be at least ``min_bytes``, and a ``.task``
+    bundle must be a valid zip (MediaPipe bundles are zip archives, so a
+    truncated one would otherwise fail later with an opaque "Unable to open
+    zip archive"). The zip check is skipped for other suffixes: the face
+    models downloaded through this same function are ``.onnx`` files, which
+    are not zips.
     """
     import shutil
     import tempfile
     import urllib.request
+    import zipfile
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[gaitscreen] downloading {label} to {destination} …")
 
-    handle, temporary = tempfile.mkstemp(
-        dir=destination.parent, suffix=".task.partial"
-    )
-    os.close(handle)
-    temporary_path = Path(temporary)
+    last_exc: Exception | None = None
+    for attempt in (1, 2):
+        handle, temporary = tempfile.mkstemp(
+            dir=destination.parent, suffix=".task.partial"
+        )
+        os.close(handle)
+        temporary_path = Path(temporary)
+        try:
+            print(f"[gaitscreen] downloading {label} to {destination} …"
+                  + ("" if attempt == 1 else " (retry)"))
+            with urllib.request.urlopen(url, timeout=120) as response, \
+                    open(temporary_path, "wb") as out:
+                shutil.copyfileobj(response, out)
+                raw_length = response.headers.get("Content-Length")
 
-    try:
-        with urllib.request.urlopen(url, timeout=120) as response, \
-                open(temporary_path, "wb") as out:
-            shutil.copyfileobj(response, out)
+            expected: int | None = None
+            if raw_length is not None:
+                try:
+                    expected = int(raw_length)
+                except ValueError:
+                    expected = None
 
-        if temporary_path.stat().st_size < min_bytes:
-            raise OSError(
-                f"downloaded file is only {temporary_path.stat().st_size} bytes; "
-                "the model URL may have moved"
-            )
-        # os.replace is atomic on the same filesystem, so a second process can
-        # never observe a half-written model.
-        os.replace(temporary_path, destination)
-    except Exception as exc:
-        temporary_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"could not download the {label} from {url}: {exc}\n"
-            f"Fetch it manually with:\n  curl -sSL -o {destination} {url}"
-        ) from exc
+            size = temporary_path.stat().st_size
+            if expected is not None and size != expected:
+                raise OSError(
+                    f"downloaded file is {size} bytes but the server sent "
+                    f"Content-Length: {expected}; the download was truncated"
+                )
+            if size < min_bytes:
+                raise OSError(
+                    f"downloaded file is only {size} bytes; "
+                    "the model URL may have moved"
+                )
+            if destination.suffix == ".task" and not zipfile.is_zipfile(temporary_path):
+                raise OSError(
+                    "downloaded file is not a valid model bundle "
+                    "(not a zip archive); the download was truncated"
+                )
+            # os.replace is atomic on the same filesystem, so a second process can
+            # never observe a half-written model.
+            os.replace(temporary_path, destination)
+            print(f"[gaitscreen] {label} ready "
+                  f"({destination.stat().st_size / 1e6:.1f} MB)")
+            return destination
+        except Exception as exc:
+            temporary_path.unlink(missing_ok=True)
+            last_exc = exc
+            if attempt == 1:
+                print(f"[gaitscreen] download attempt 1 failed ({exc}); retrying …")
+                continue
+            break
 
-    print(f"[gaitscreen] {label} ready ({destination.stat().st_size / 1e6:.1f} MB)")
-    return destination
+    raise RuntimeError(
+        f"could not download the {label} from {url}: {last_exc}\n"
+        f"Fetch it manually with:\n  curl -sSL -o {destination} {url}"
+    ) from last_exc
 
 
 def extract(
