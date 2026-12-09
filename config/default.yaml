@@ -52,6 +52,12 @@ landmarks:
   # MediaPipe `visibility` is not a calibrated probability; treat as a soft
   # score. Samples below this are marked invalid and interpolated over.
   visibility_threshold: 0.5
+  # If that threshold leaves no usable stride at all, retry once at this
+  # lower threshold. Loose clothing, occlusion and a small subject can put
+  # real ankles between 0.3 and 0.5; the retry is accepted only if it finds
+  # strides and the person-coherence gate still passes, so normal walks keep
+  # the stricter, already-tested path.
+  retry_visibility_threshold: 0.3
   # Gaps longer than this are NOT interpolated; the series is split into
   # separate analysis segments instead.
   max_interpolation_gap_frames: 6
@@ -234,9 +240,14 @@ diagnostics:
   # A pose model will sometimes invent a body on furniture, especially while
   # the camera moves. No single weak signal proves that happened: a real
   # person may enter late, be partly out of frame, or be filmed handheld.
-  # Reject the clip as no coherent walking person only when the tracked
-  # anatomy is impossible (median nose at or below the ankles) or at least
-  # three independent coherence checks fail together.
+  # Anatomy is therefore the first question. A body whose joints stay in
+  # upright order with human proportions is not rejected merely because the
+  # recording is short, shaky or partly occluded; those problems already make
+  # it low-confidence or unmeasurable. A body with impossible ordering or
+  # proportions is rejected even when detection looks clean, as a still empty
+  # room can produce. Ambiguous anatomy needs several independent failures.
+  # This cannot distinguish a real walker from a sufficiently clear walker on
+  # a television, poster or mirror; that needs scene context, not pose alone.
   person_gate:
     min_detection_rate: 0.60
     min_fully_visible_frac: 0.60
@@ -244,6 +255,14 @@ diagnostics:
     max_identity_jumps: 1
     max_camera_shake_frac: 0.10
     min_failed_checks: 3
+    coherent_order_frac: 0.80
+    incoherent_order_frac: 0.50
+    min_height_leg_ratio: 1.35
+    max_height_leg_ratio: 2.60
+    min_trunk_leg_ratio: 0.35
+    max_trunk_leg_ratio: 1.05
+    max_ankle_separation_leg: 1.80
+    max_identity_jumps_coherent: 3
 
 flagging:
   # --- Absolute thresholds (ILLUSTRATIVE -- review before deployment) ---

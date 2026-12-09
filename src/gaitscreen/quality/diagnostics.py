@@ -22,6 +22,7 @@ Two rules keep this useful rather than noisy:
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
@@ -575,17 +576,125 @@ def _check_walk_length(extraction, analysis, series, raw, leg_px, cfg, out):
     )
 
 
+def _person_coherence_measurements(series, raw, leg_px):
+    """Anatomy and motion evidence, independent of how clean the clip looks.
+
+    The pose model can return a body-shaped answer for furniture.  Ordering
+    and proportions are the evidence that separates that answer from a real
+    person in a poor recording: shoulders stay above hips, hips above knees,
+    knees above ankles, and nose-to-ankle height is roughly twice a leg.
+    A seated person, pet, curtain or piece of furniture breaks one or more
+    of those relationships.  A television, poster or mirror showing a real
+    walker may not, so this is a coherence gate, not scene understanding.
+    """
+    if series is None:
+        return {}
+    nose = series.point(PL.NOSE)
+    shoulder = series.midpoint(*SHOULDERS)
+    hip = series.midpoint(*HIPS)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        knee = np.nanmean(
+            series.xy[:, [int(PL.LEFT_KNEE), int(PL.RIGHT_KNEE)], :], axis=1)
+        ankle_y = np.nanmin(
+            series.xy[:, [int(PL.LEFT_ANKLE), int(PL.RIGHT_ANKLE)], 1], axis=1)
+        leg = np.nanmean([
+            np.linalg.norm(
+                series.joint(side, "hip") - series.joint(side, "ankle"), axis=1)
+            for side in ("left", "right")
+        ], axis=0)
+    trunk = np.linalg.norm(shoulder - hip, axis=1)
+    height = nose[:, 1] - ankle_y
+    ankle_sep = np.abs(
+        series.joint("left", "ankle")[:, 0]
+        - series.joint("right", "ankle")[:, 0])
+
+    def finite_median(values):
+        values = np.asarray(values, dtype=float)
+        values = values[np.isfinite(values)]
+        return float(np.median(values)) if values.size else float("nan")
+
+    def finite_percentile(values, percentile):
+        values = np.asarray(values, dtype=float)
+        values = values[np.isfinite(values)]
+        return (float(np.percentile(values, percentile))
+                if values.size else float("nan"))
+
+    def order_fraction(upper, lower, valid):
+        return (float(np.mean(upper[valid] > lower[valid]))
+                if np.any(valid) else float("nan"))
+
+    body_valid = (
+        np.isfinite(shoulder[:, 1]) & np.isfinite(hip[:, 1])
+        & np.isfinite(knee[:, 1]) & np.isfinite(ankle_y)
+        & np.isfinite(leg) & (leg > 0)
+    )
+    nose_valid = body_valid & np.isfinite(nose[:, 1])
+    order = [
+        order_fraction(shoulder[:, 1], hip[:, 1], body_valid),
+        order_fraction(hip[:, 1], knee[:, 1], body_valid),
+        order_fraction(knee[:, 1], ankle_y, body_valid),
+    ]
+    leg_median = finite_median(leg[body_valid])
+    height_median = finite_median(height[nose_valid])
+    height_iqr = (
+        finite_percentile(height[nose_valid], 75)
+        - finite_percentile(height[nose_valid], 25))
+    leg_iqr = (
+        finite_percentile(leg[body_valid], 75)
+        - finite_percentile(leg[body_valid], 25))
+    ankle_iqr = (
+        finite_percentile(ankle_sep[body_valid], 75)
+        - finite_percentile(ankle_sep[body_valid], 25))
+
+    longest_run = 0
+    current_run = 0
+    detected = getattr(raw, "detected", None)
+    if detected is not None:
+        for found in detected:
+            current_run = current_run + 1 if found else 0
+            longest_run = max(longest_run, current_run)
+    hip_x = hip[np.isfinite(hip[:, 0]), 0]
+
+    return {
+        "person_anatomy_frames": int(np.sum(body_valid)),
+        "person_nose_frames": int(np.sum(nose_valid)),
+        "person_order_frac": min(order) if order and np.isfinite(order).all() else float("nan"),
+        "person_nose_order_frac": order_fraction(
+            nose[:, 1], shoulder[:, 1], nose_valid),
+        "person_height_leg_ratio": _safe_div(height_median, leg_median),
+        "person_trunk_leg_ratio": _safe_div(
+            finite_median(trunk[body_valid]), leg_median),
+        "person_height_iqr_ratio": (
+            _safe_div(height_iqr, abs(height_median))
+            if np.isfinite(height_median) and height_median else float("nan")),
+        "person_leg_iqr_ratio": _safe_div(leg_iqr, leg_median),
+        "person_ankle_separation_iqr_leg": _safe_div(ankle_iqr, leg_median),
+        "person_ankle_separation_p95_leg": _safe_div(
+            finite_percentile(ankle_sep[body_valid], 95), leg_median),
+        "person_hip_travel_leg_lengths": (
+            _safe_div(float(np.ptp(hip_x)), leg_median)
+            if hip_x.size else float("nan")),
+        "person_longest_detected_s": (
+            longest_run / series.fps if series.fps else float("nan")),
+    }
+
+
 def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
     """Reject a hallucinated body before its numbers can look like a walk.
 
     MediaPipe always returns a body-shaped answer when it detects anything;
     on furniture in a moving empty room, that answer can still produce gait
-    cycles. The individual warnings are not enough on their own, because a
-    real recording can legitimately have one or two of them. The gate therefore
-    requires either impossible upright anatomy or several independent failures
-    at once. This is a recording-validity decision, not a judgement about a
-    person.
+    cycles.  Recording failures alone do not prove a hallucination, because
+    a real person can enter late, be occluded, be small in frame, or be
+    filmed handheld.  The gate therefore asks first whether the tracked
+    anatomy is human and upright.  Coherent anatomy rescues a poor real
+    recording from being called an empty room.  Impossible anatomy rejects
+    even a clean-looking static hallucination.  Ambiguous anatomy, such as a
+    seated person or a partly cropped body, needs several independent
+    recording, anatomy and motion failures before it is rejected.
     """
+    out.update(_person_coherence_measurements(series, raw, leg_px))
     detection_rate = float(out.get(
         "detection_rate", getattr(raw, "detection_rate", 0.0)))
     fully_visible = float(out.get("fully_visible_frac", 0.0))
@@ -600,6 +709,16 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
     max_jumps = int(cfg.get("person_gate.max_identity_jumps", 1))
     max_shake = float(cfg.get("person_gate.max_camera_shake_frac", 0.10))
     min_failed = int(cfg.get("person_gate.min_failed_checks", 3))
+    coherent_order = float(cfg.get("person_gate.coherent_order_frac", 0.80))
+    incoherent_order = float(cfg.get("person_gate.incoherent_order_frac", 0.50))
+    min_height_leg = float(cfg.get("person_gate.min_height_leg_ratio", 1.35))
+    max_height_leg = float(cfg.get("person_gate.max_height_leg_ratio", 2.60))
+    min_trunk_leg = float(cfg.get("person_gate.min_trunk_leg_ratio", 0.35))
+    max_trunk_leg = float(cfg.get("person_gate.max_trunk_leg_ratio", 1.05))
+    max_ankle_sep = float(cfg.get(
+        "person_gate.max_ankle_separation_leg", 1.80))
+    max_jumps_coherent = int(cfg.get(
+        "person_gate.max_identity_jumps_coherent", 3))
 
     failed: list[str] = []
     if detection_rate < min_detection:
@@ -622,29 +741,134 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
             f"the background moved across {camera_shake:.0%} of frame width"
         )
 
-    impossible_anatomy = np.isfinite(height_frac) and height_frac <= 0
-    if not impossible_anatomy and len(failed) < min_failed:
-        return None
+    order_frac = float(out.get("person_order_frac", float("nan")))
+    nose_order = float(out.get("person_nose_order_frac", float("nan")))
+    height_leg = float(out.get("person_height_leg_ratio", float("nan")))
+    trunk_leg = float(out.get("person_trunk_leg_ratio", float("nan")))
+    ankle_p95 = float(out.get(
+        "person_ankle_separation_p95_leg", float("nan")))
+    ankle_iqr = float(out.get(
+        "person_ankle_separation_iqr_leg", float("nan")))
+    hip_travel = float(out.get(
+        "person_hip_travel_leg_lengths", float("nan")))
+    longest_detected = float(out.get(
+        "person_longest_detected_s", float("nan")))
+    anatomy_frames = int(out.get("person_anatomy_frames", 0) or 0)
+    nose_frames = int(out.get("person_nose_frames", 0) or 0)
+    anatomy_available = anatomy_frames >= 10 and np.isfinite(order_frac)
 
-    if impossible_anatomy:
-        reason = (
-            "the median tracked nose was at or below the ankles, which cannot "
-            "be an upright walking person"
-        )
-        if failed:
-            reason += "; also, " + "; ".join(failed)
+    anatomy_failed: list[str] = []
+    if anatomy_available and order_frac < incoherent_order:
+        anatomy_failed.append(
+            "the shoulders, hips, knees and ankles were not in upright order "
+            f"in {1 - order_frac:.0%} of tracked frames")
+    if nose_frames >= 10 and np.isfinite(nose_order) \
+            and nose_order < incoherent_order:
+        anatomy_failed.append(
+            f"the nose was above the shoulders in only {nose_order:.0%} "
+            "of tracked frames")
+    if np.isfinite(height_leg) and not 1.0 <= height_leg <= 3.2:
+        anatomy_failed.append(
+            f"nose-to-ankle height was {height_leg:.2f} leg lengths")
+    if np.isfinite(trunk_leg) and not 0.20 <= trunk_leg <= 1.25:
+        anatomy_failed.append(
+            f"trunk length was {trunk_leg:.2f} leg lengths")
+    if np.isfinite(ankle_p95) and ankle_p95 > max_ankle_sep:
+        anatomy_failed.append(
+            f"the ankles separated by up to {ankle_p95:.1f} leg lengths")
+    height_iqr = float(out.get("person_height_iqr_ratio", float("nan")))
+    if np.isfinite(height_iqr) and height_iqr > 0.65:
+        anatomy_failed.append("the tracked body height changed implausibly")
+    leg_iqr = float(out.get("person_leg_iqr_ratio", float("nan")))
+    if np.isfinite(leg_iqr) and leg_iqr > 0.45:
+        anatomy_failed.append("the tracked leg length changed implausibly")
+
+    nose_coherent = (
+        nose_frames < 10 or not np.isfinite(nose_order)
+        or nose_order >= coherent_order)
+    height_coherent = (
+        not np.isfinite(height_leg)
+        or min_height_leg <= height_leg <= max_height_leg)
+    coherent_anatomy = bool(
+        anatomy_available
+        and order_frac >= coherent_order
+        and nose_coherent
+        and height_coherent
+        and np.isfinite(trunk_leg)
+        and min_trunk_leg <= trunk_leg <= max_trunk_leg
+        and (not np.isfinite(ankle_p95) or ankle_p95 <= 1.50)
+    )
+    impossible_anatomy = bool(
+        (np.isfinite(height_frac) and height_frac <= 0)
+        or (anatomy_available and order_frac <= 0.25)
+        or (np.isfinite(height_leg) and height_leg <= 0.50)
+    )
+
+    summary = getattr(analysis, "cycle_summary", None) or {}
+    valid_cycles = int(summary.get("n_valid", out.get("strides_valid", 0)) or 0)
+    size_change = float(out.get("view_size_change", 0.0) or 0.0)
+    walking_motion_absent = bool(
+        valid_cycles > 0
+        and np.isfinite(ankle_iqr) and ankle_iqr < 0.04
+        and np.isfinite(hip_travel) and hip_travel < 0.30
+        and size_change < 0.10
+    )
+    motion_failed: list[str] = []
+    if walking_motion_absent:
+        motion_failed.append(
+            "the hips and ankles did not move like walking, despite gait "
+            "cycles being reported")
+    if valid_cycles >= 4 and np.isfinite(longest_detected) \
+            and longest_detected < 0.80:
+        motion_failed.append(
+            f"the longest continuous pose track was {longest_detected:.1f}s")
+    stride_time = getattr(
+        getattr(analysis, "metrics", None), "stride_time_mean_s", None)
+    event_agreement = getattr(analysis, "event_agreement_ms", None)
+    if valid_cycles >= 4 and stride_time and event_agreement \
+            and event_agreement > 400 * float(stride_time):
+        motion_failed.append(
+            "two independent step-timing methods disagreed by "
+            f"{event_agreement:.0f}ms")
+
+    if impossible_anatomy or len(anatomy_failed) >= 2:
+        reasons = anatomy_failed or [
+            "the median tracked nose was at or below the ankles, which "
+            "cannot be an upright walking person"]
+        reasons.extend(motion_failed)
+        reasons.extend(failed)
+    elif coherent_anatomy:
+        # A real but poor recording stays a poor recording.  It is not
+        # relabelled as an empty room unless the tracker plainly switched
+        # bodies repeatedly or reported cycles without walking motion.
+        reasons = []
+        if identity_jumps > max_jumps_coherent:
+            reasons.append(
+                f"tracking jumped impossibly {identity_jumps} times")
+        reasons.extend(motion_failed)
+        if not reasons:
+            out["person_gate_failed_checks"] = failed
+            out["person_gate_anatomy_failed_checks"] = anatomy_failed
+            return None
     else:
-        reason = "; ".join(failed)
+        reasons = [*anatomy_failed, *motion_failed, *failed]
+        if len(reasons) < min_failed:
+            out["person_gate_failed_checks"] = failed
+            out["person_gate_anatomy_failed_checks"] = anatomy_failed
+            return None
+
     out["person_gate_failed_checks"] = failed
+    out["person_gate_anatomy_failed_checks"] = anatomy_failed
     return Diagnostic(
         code="no_coherent_person",
         severity="blocker",
         title="No coherent walking person was found",
         detail=(
             "The pose tracker produced body-shaped landmarks, but they do not "
-            f"describe one coherent walking person: {reason}. Any gait numbers "
-            "from this clip would describe the tracking failure, not a walk, "
-            "so they have been withheld."
+            "describe one coherent walking person: "
+            + "; ".join(dict.fromkeys(reasons))
+            + ". Any gait numbers from this clip would describe the tracking "
+            "failure, not a walk, so they have been withheld."
         ),
         fix=(
             "Keep the camera fixed and record one person walking fully in "
@@ -658,7 +882,16 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
             "identity_jumps": identity_jumps,
             "camera_shake_frac": camera_shake,
             "failed_checks": failed,
-            "impossible_anatomy": bool(impossible_anatomy),
+            "anatomy_failed_checks": anatomy_failed,
+            "motion_failed_checks": motion_failed,
+            "impossible_anatomy": impossible_anatomy,
+            "coherent_anatomy": coherent_anatomy,
+            "order_frac": order_frac,
+            "nose_order_frac": nose_order,
+            "height_leg_ratio": height_leg,
+            "trunk_leg_ratio": trunk_leg,
+            "ankle_separation_p95_leg": ankle_p95,
+            "longest_detected_s": longest_detected,
         },
     )
 

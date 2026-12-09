@@ -309,3 +309,128 @@ def test_blockers_are_separable_from_advice(cfg):
     report, _ = _report(cfg, **_clean(cfg, leg_length_px=50, n_strides=3))
     assert report.blockers
     assert all(d.severity == "blocker" for d in report.blockers)
+
+
+def _person_gate_measurements(**overrides):
+    measurements = {
+        "detection_rate": 0.95,
+        "fully_visible_frac": 0.95,
+        "subject_height_frac": 0.55,
+        "identity_jumps": 0,
+        "camera_shake_frac": 0.0,
+        "person_anatomy_frames": 300,
+        "person_nose_frames": 300,
+        "person_order_frac": 0.98,
+        "person_nose_order_frac": 0.99,
+        "person_height_leg_ratio": 1.94,
+        "person_trunk_leg_ratio": 0.74,
+        "person_height_iqr_ratio": 0.04,
+        "person_leg_iqr_ratio": 0.08,
+        "person_ankle_separation_iqr_leg": 0.35,
+        "person_ankle_separation_p95_leg": 0.75,
+        "person_hip_travel_leg_lengths": 5.0,
+        "person_longest_detected_s": 5.0,
+    }
+    measurements.update(overrides)
+    return measurements
+
+
+def test_coherent_anatomy_rescues_poor_real_recording(cfg):
+    """Late entry, occlusion and shake do not make a real person furniture."""
+    section = cfg.section("diagnostics")
+    measurements = _person_gate_measurements(
+        detection_rate=0.15,
+        fully_visible_frac=0.04,
+        subject_height_frac=0.30,
+        identity_jumps=1,
+        camera_shake_frac=0.20,
+        person_longest_detected_s=0.46,
+    )
+    assert _check_coherent_person(
+        None, None, None, None, None, section, measurements) is None
+
+
+def test_clean_static_hallucination_is_rejected_by_anatomy(cfg):
+    """A still empty room can have clean detection and no camera shake."""
+    section = cfg.section("diagnostics")
+    measurements = _person_gate_measurements(
+        detection_rate=0.90,
+        fully_visible_frac=0.90,
+        subject_height_frac=-0.05,
+        person_order_frac=0.0,
+        person_nose_order_frac=0.15,
+        person_height_leg_ratio=-0.33,
+        person_ankle_separation_p95_leg=1.72,
+        person_hip_travel_leg_lengths=0.09,
+        person_longest_detected_s=0.30,
+    )
+    diagnostic = _check_coherent_person(
+        None, None, None, None, None, section, measurements)
+    assert diagnostic is not None
+    assert diagnostic.code == "no_coherent_person"
+    assert len(diagnostic.measured["anatomy_failed_checks"]) >= 2
+
+
+def test_ambiguous_anatomy_needs_independent_failures(cfg):
+    """Seated or pet-like proportions are not rejected on one signal."""
+    section = cfg.section("diagnostics")
+    ambiguous = _person_gate_measurements(
+        person_order_frac=0.40,
+        person_height_leg_ratio=1.10,
+    )
+    assert _check_coherent_person(
+        None, None, None, None, None, section, dict(ambiguous)) is None
+
+    poor = {
+        **ambiguous,
+        "detection_rate": 0.30,
+        "fully_visible_frac": 0.30,
+    }
+    diagnostic = _check_coherent_person(
+        None, None, None, None, None, section, poor)
+    assert diagnostic is not None
+    assert diagnostic.code == "no_coherent_person"
+
+
+def test_coherent_anatomy_with_repeated_switching_is_rejected(cfg):
+    section = cfg.section("diagnostics")
+    measurements = _person_gate_measurements(identity_jumps=5)
+    diagnostic = _check_coherent_person(
+        None, None, None, None, None, section, measurements)
+    assert diagnostic is not None
+    assert "tracking jumped" in diagnostic.detail
+
+
+def test_reported_cycles_without_walking_motion_are_rejected(cfg):
+    from types import SimpleNamespace
+
+    section = cfg.section("diagnostics")
+    analysis = SimpleNamespace(
+        cycle_summary={"n_valid": 6},
+        metrics=SimpleNamespace(stride_time_mean_s=1.0),
+        event_agreement_ms=20.0,
+    )
+    measurements = _person_gate_measurements(
+        person_ankle_separation_iqr_leg=0.01,
+        person_hip_travel_leg_lengths=0.10,
+    )
+    diagnostic = _check_coherent_person(
+        None, analysis, None, None, None, section, measurements)
+    assert diagnostic is not None
+    assert "did not move like walking" in diagnostic.detail
+
+
+def test_lower_visibility_retry_recovers_real_strides(cfg):
+    """Real ankles below 0.5 visibility should not read as no steps at all."""
+    extraction, _ = build_extraction(cfg, **_clean(cfg))
+    lower = [int(SIDE_LANDMARKS[s][j]) for s in ("left", "right")
+             for j in ("knee", "ankle", "heel", "foot_index")]
+    extraction.raw.visibility[:, lower] = 0.4
+    extraction.series.xy[:, lower] = np.nan
+    extraction.segments = []
+
+    result = analyse_extraction(extraction, cfg, user_id="u")
+
+    assert result.metrics.n_strides_valid > 0
+    assert not result.diagnostics.no_coherent_person
+    assert any("retried at 0.3" in note for note in result.notes)

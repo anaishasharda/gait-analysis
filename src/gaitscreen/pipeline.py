@@ -256,19 +256,28 @@ def analyse_extraction(
     be tracked once and still be judged against each person's own history.
     """
     session_date = session_date or date_type.today().isoformat()
-    analysis = analyse(extraction, cfg)
-    coronal = analysis.view is not None and analysis.view.kind == view_module.CORONAL
-    quality = score_session(
-        extraction.series, extraction.raw, cfg,
-        cycles=None if coronal else analysis.cycles,
-        n_passes=analysis.metrics.n_passes if coronal else None,
-        declared_device=declared_device,
-    )
-    # Diagnostics describe the *recording*, and the most useful of them (how
-    # many strides survived) is only known once segmentation has been
-    # attempted. They run before flagging so a hallucinated body can be
-    # rejected before any metric is compared with a threshold or baseline.
-    recording = diagnose(extraction, analysis, cfg)
+    analysis, quality, recording = _analyse_once(
+        extraction, cfg, declared_device=declared_device)
+    retry_notes: list[str] = []
+    if not recording.no_coherent_person \
+            and int((analysis.cycle_summary or {}).get("n_valid", 0) or 0) == 0:
+        retry = _retry_lower_visibility(extraction, cfg)
+        if retry is not None:
+            retry_extraction, retry_cfg = retry
+            retry_analysis, retry_quality, retry_recording = _analyse_once(
+                retry_extraction, cfg, declared_device=declared_device)
+            retry_valid = int(
+                (retry_analysis.cycle_summary or {}).get("n_valid", 0) or 0)
+            if retry_valid > 0 and not retry_recording.no_coherent_person:
+                extraction = retry_extraction
+                analysis = retry_analysis
+                quality = retry_quality
+                recording = retry_recording
+                retry_notes.append(
+                    "no usable stride survived the normal landmark-visibility "
+                    "threshold, so the stored landmarks were retried at "
+                    f"{retry_cfg['landmarks.visibility_threshold']:.1f}; "
+                    f"{retry_valid} usable stride(s) were recovered")
     if recording.no_coherent_person:
         _reject_no_coherent_person(analysis, quality)
     flags = evaluate_flags(
@@ -287,8 +296,49 @@ def analyse_extraction(
         session_date=session_date,
         session_id=make_session_id(user_id, session_date, str(extraction.info.path)),
         assistive_device=quality.assistive_device,
-        notes=flags.baseline_notes,
+        notes=[*retry_notes, *flags.baseline_notes],
     )
+
+
+def _analyse_once(extraction: Extraction, cfg: Config, *, declared_device=None):
+    """Segment, score and diagnose one extraction without flagging it."""
+    analysis = analyse(extraction, cfg)
+    coronal = analysis.view is not None and analysis.view.kind == view_module.CORONAL
+    quality = score_session(
+        extraction.series, extraction.raw, cfg,
+        cycles=None if coronal else analysis.cycles,
+        n_passes=analysis.metrics.n_passes if coronal else None,
+        declared_device=declared_device,
+    )
+    # Diagnostics describe the *recording*, and the most useful of them (how
+    # many strides survived) is only known once segmentation has been
+    # attempted. They run before flagging so a hallucinated body can be
+    # rejected before any metric is compared with a threshold or baseline.
+    recording = diagnose(extraction, analysis, cfg)
+    return analysis, quality, recording
+
+
+def _retry_lower_visibility(extraction: Extraction, cfg: Config):
+    """Rebuild trajectories from stored landmarks at a lower threshold.
+
+    Pose estimation is not repeated.  This only runs when the normal path
+    found no usable stride, and the caller accepts the retry only when it
+    finds strides without tripping the person-coherence gate.
+    """
+    current = float(cfg["landmarks.visibility_threshold"])
+    retry = float(cfg.get("landmarks.retry_visibility_threshold", current))
+    if retry >= current:
+        return None
+    retry_cfg = cfg.with_overrides(
+        {"landmarks": {"visibility_threshold": retry}})
+    retry_extraction = extraction_from_raw(
+        extraction.raw,
+        retry_cfg,
+        motion=extraction.camera_motion,
+        calibration=extraction.calibration,
+        lens=extraction.lens,
+    )
+    return retry_extraction, retry_cfg
 
 
 def _reject_no_coherent_person(analysis: SessionAnalysis,
