@@ -131,6 +131,25 @@ DEFAULTS: dict[str, Any] = {
         # unless this is true -- matters when host is opened to the network.
         "allow_remote_changes": False,
     },
+    "health": {
+        "heartbeat_s": 300,       # status posted to the server/watcher
+        # Optional Healthchecks-style ping URL, e.g. https://hc-ping.com/<uuid>.
+        # Treat it as a secret. Only device id, status and issue codes are sent;
+        # never the upload token or resident data.
+        "ping_url": None,
+        "ping_timeout_s": 10,
+        "startup_grace_s": 60,    # no success heartbeat/ping before this; crash loops stay silent
+        "camera_stale_s": 10.0,   # no frame for this long = camera problem
+        # alert: report only. restart: exit so systemd restarts the service
+        # (use on the Pi; a manually started laptop service will just stop).
+        "camera_stale_action": "alert",
+        "analysis_timeout_s": 1800.0,
+        "max_analysis_attempts": 3,
+        # Alert in health status if no motion is seen for this long.
+        # Empty disables it; set per site (a quiet wing is not a fault).
+        "no_motion_alert_s": None,
+        "disk_free_min_gb": 2.0,
+    },
     "analysis_overrides": {},
 }
 
@@ -240,6 +259,27 @@ def _validate(data: dict) -> None:
         problems.append("camera.sensor_mode must be auto or full")
     if data["camera"]["rotate"] not in (0, 90, 180, 270):
         problems.append("camera.rotate must be 0, 90, 180 or 270")
+    health = data.get("health") or {}
+    if health.get("camera_stale_action") not in ("alert", "restart"):
+        problems.append("health.camera_stale_action must be alert or restart")
+    for key in ("heartbeat_s", "ping_timeout_s", "startup_grace_s", "camera_stale_s", "analysis_timeout_s",
+                "max_analysis_attempts", "disk_free_min_gb"):
+        try:
+            if float(health.get(key)) <= 0:
+                problems.append(f"health.{key} must be positive")
+        except (TypeError, ValueError):
+            problems.append(f"health.{key} must be a number")
+    ping_url = health.get("ping_url")
+    if ping_url and not (str(ping_url).startswith("https://")
+                         or str(ping_url).startswith("http://127.0.0.1")
+                         or str(ping_url).startswith("http://localhost")):
+        problems.append("health.ping_url must be https (http only for localhost testing)")
+    if health.get("no_motion_alert_s") is not None:
+        try:
+            if float(health["no_motion_alert_s"]) <= 0:
+                problems.append("health.no_motion_alert_s must be positive or empty")
+        except (TypeError, ValueError):
+            problems.append("health.no_motion_alert_s must be a number or empty")
     if problems:
         raise ValueError("invalid gaitedge settings: " + "; ".join(problems))
 

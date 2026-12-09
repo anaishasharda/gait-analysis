@@ -1152,3 +1152,119 @@ def test_slow_local_light_fade_does_not_start(settings_factory):
         events.append(trigger.feed(frame, (90 + step) / 30).kind)
     assert "start" not in events
     assert trigger.lighting_resets >= 1
+
+
+def test_health_status_reports_no_motion_disk_and_camera(settings_factory, monkeypatch):
+    import time as _time
+
+    from gaitedge import health as health_mod
+    from gaitedge.agent import Agent
+
+    monkeypatch.setattr(health_mod, "clock_synchronized", lambda: False)
+    agent = Agent(settings_factory(health__no_motion_alert_s=3600,
+                                   health__disk_free_min_gb=999999))
+    agent._camera_running = True
+    agent._last_frame_mono = _time.monotonic() - 30
+    agent._health_state["last_motion_at"] = _time.time() - 7200
+    health = agent.health_status()
+    codes = {i["code"] for i in health["issues"]}
+    assert health["status"] == "error"
+    assert {"camera_stale", "disk_low", "clock_not_synchronized", "no_motion"} <= codes
+    assert health["camera"]["frame_age_s"] >= 30
+    assert agent._heartbeat()["health"]["status"] == "error"
+    assert agent._live_status()["health"]["status"] == "error"
+
+
+def test_health_state_persists_last_motion(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    settings = settings_factory()
+    agent = Agent(settings)
+    agent._health_state["last_motion_at"] = _time.time() - 60
+    agent._write_health_state(force=True)
+    again = Agent(settings)
+    assert again._health_state["last_motion_at"] == agent._health_state["last_motion_at"]
+
+
+def test_analysis_timeout_is_bounded(settings_factory, monkeypatch):
+    import subprocess
+    import time as _time
+    from types import SimpleNamespace
+
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory(health__analysis_timeout_s=0.2))
+    job = SimpleNamespace(dir=agent.settings.root, clip=agent.settings.root / "clip.mkv",
+                          id="timeout-job")
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        "gaitedge.agent.subprocess.Popen",
+        lambda *a, **k: real_popen(
+            ["python3", "-c", "import time; time.sleep(30)"],
+            stdout=k.get("stdout"), stderr=k.get("stderr")))
+    started = _time.monotonic()
+    assert agent._analyse_in_child(job) is False
+    assert _time.monotonic() - started < 5
+
+
+def test_health_ping_adapter_sends_minimal_status_without_token(settings_factory, monkeypatch):
+    from types import SimpleNamespace
+
+    from gaitedge.agent import Agent
+
+    calls = []
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        calls.append((url, data.decode(), headers, timeout))
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr("requests.post", fake_post)
+    agent = Agent(settings_factory(
+        health__ping_url="https://hc-ping.com/test-uuid",
+        upload__token="secret-token"))
+    assert agent._ping_health({"status": "ok", "issues": []}) is True
+    assert agent._ping_health(
+        {"status": "warning", "issues": [{"code": "no_motion"}]}) is True
+    assert agent._ping_health(
+        {"status": "error", "issues": [{"code": "camera_stale"}]}) is True
+    assert [c[0] for c in calls] == [
+        "https://hc-ping.com/test-uuid",
+        "https://hc-ping.com/test-uuid",
+        "https://hc-ping.com/test-uuid/fail",
+    ]
+    assert all("secret-token" not in c[1] for c in calls)
+    assert all("Authorization" not in c[2] for c in calls)
+    assert "status=warning" in calls[1][1] and "no_motion" in calls[1][1]
+
+
+def test_health_dead_camera_never_frames_is_error(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory())
+    agent._camera_running = True
+    agent._camera_opened_mono = _time.monotonic() - 600
+    agent._last_frame_mono = None
+    health = agent.health_status()
+    assert health["status"] == "error"
+    assert "camera_stale" in {i["code"] for i in health["issues"]}
+
+
+def test_health_restart_loop_and_camera_off_after_grace_are_errors(settings_factory):
+    import time as _time
+
+    from gaitedge.agent import Agent
+
+    settings = settings_factory()
+    agent = Agent(settings)
+    agent._health_state["recent_starts"] = [_time.time() - 60, _time.time() - 30,
+                                           _time.time()]
+    agent._camera_running = False
+    agent._started_mono = _time.monotonic() - 120
+    health = agent.health_status()
+    by_code = {i["code"]: i["severity"] for i in health["issues"]}
+    assert by_code["restart_loop"] == "error"
+    assert by_code["camera_off"] == "error"

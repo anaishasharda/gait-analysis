@@ -138,7 +138,8 @@ camera really delivers the frame rate set, the server, and the benchmark.
 
 The service publishes what the camera sees at `http://127.0.0.1:8080/`:
 the image, a red border and `● REC` timer while a walk is being recorded,
-the motion level the trigger is reacting to, the queue, and the last result.
+the motion level the trigger is reacting to, the queue, the last result, and a
+health pill (`ok`, `warning` or `error`; hover it for the issue list).
 It encodes a few frames a second, and only while someone is watching.
 
 * **On an attached monitor**, `install_pi.sh` adds
@@ -184,6 +185,76 @@ when, and each walk's result with its annotated replay playing in place.
   the walk's folder (`faces/`), so they are deleted with the walk.
 * Faces are shown only on the device itself or through a tunnel, like the
   replay. With `processing.identity: walk` or `off` new walks add no faces.
+
+## Health checks, heartbeat and remote access
+
+The device reports health in three places: the live view health pill,
+`GET /status` as `health`, and the heartbeat posted to the server. Health is
+`ok`, `warning` or `error`, with an issue list. It covers camera frame age,
+actual fps and picture size against settings, disk free space, recording
+paused for disk, clock synchronization, calibration and motion-region
+warnings, queue backlog, analysis failures, lighting resets, possible camera
+bumps, last motion and last measured walk. Last motion and last walk persist
+in `health.json` in the storage folder, so a restart does not reset the
+no-motion clock.
+
+Relevant settings are under `health:` in the YAML file:
+
+* `heartbeat_s`: how often status is posted when a server is configured,
+  and how often the optional ping watcher is pinged.
+* `startup_grace_s`: first heartbeat and ping wait this long, so a crash
+  loop never pings success. Three or more starts in 10 minutes are reported
+  as a restart-loop error, and a camera that opens but never delivers a
+  frame is reported stale after `camera_stale_s` plus 30 seconds.
+* `ping_url`: optional Healthchecks-style URL such as
+  `https://hc-ping.com/<uuid>`. Treat it as a secret. The device sends only
+  device ID, health status and issue codes, with no upload token and no
+  resident data. Serious `error` health uses the `/fail` URL; `warning`
+  still pings success so it is logged without paging anyone.
+* `camera_stale_s` and `camera_stale_action`: if no frame arrives for this
+  long, report it (`alert`) or exit so systemd restarts the service
+  (`restart`, for the Pi; a manually started laptop service will just stop).
+* `analysis_timeout_s` and `max_analysis_attempts`: a hung analysis child is
+  killed and retried; after the attempt limit the job is quarantined in
+  `failed` instead of blocking the queue forever.
+* `no_motion_alert_s`: warn if no motion is seen for this long. Set it per
+  site or leave it empty; a quiet wing is not automatically a fault.
+* `disk_free_min_gb`: warn below this much free space.
+
+The heartbeat is the contract with whatever watches the fleet: a server, a
+small monitoring endpoint, or an uptime service. That watcher must alert when
+heartbeats stop, for example email after two or three missed beats and SMS
+only as escalation. A device that has lost power or network cannot send its
+own offline alert. Alert text should stay generic: device ID, site, problem
+type and time, with no resident names or health data.
+
+Before a pilot, create one watcher check per unit, set its period to
+`health.heartbeat_s` and its grace period to two or three missed beats, add
+email plus push recipients, put the ping URL in the Pi config, then test one
+forced failure and one recovery. The response runbook is: alert, check the
+unit through the SSH tunnel, inspect live feed, service status and logs, ask
+the facility contact to check power or network if the Pi is unreachable, and
+stop trusting measurements if the camera has moved until recalibration.
+
+For remote checking, keep the preview local-only
+(`preview.host: 127.0.0.1`, `allow_remote_changes: false`) and reach it
+through SSH. On the same network:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 anaisha@<pi-address>
+# then open http://127.0.0.1:8080/ on the laptop
+```
+
+For a facility Pi reached from home, put the Pi and the operator laptop on
+Tailscale or WireGuard before deployment, restrict access to the operator
+devices and SSH port, use SSH keys, and get the facility's approval for
+remote access in the pilot agreement. Then use the same SSH tunnel over the
+private network name, for example `anaisha@cadencecare-hallway-1`. Check the
+live feed, `/walks`, `/calibrate`, `systemctl status gaitedge`, recent
+`journalctl -u gaitedge` output, and `doctor` if needed. If the camera has
+moved, do not silently recalibrate and continue: floor marks, motion region
+and speed calibration may all be invalid, so record the incident and
+recalibrate properly with the facility.
 
 ## Calibrating a hallway
 
@@ -258,8 +329,11 @@ Full contract in `gaitedge/uploader.py`; an executable reference in
   (128 floats, unit length), `score`, `size_px`, `t`; `seconds`; `error` if
   the pass failed). Signatures from the `full` model differ slightly from
   `heavy` (thigh-to-shin 0.941 vs 0.929 on one clip): keep one model per site.
-* `POST /api/v1/devices/<id>/heartbeat`: JSON status every 5 minutes —
-  queue depths, disk, CPU temperature, processing mode.
+* `POST /api/v1/devices/<id>/heartbeat`: JSON status every
+  `health.heartbeat_s` seconds (default 5 minutes) — version, state,
+  processing mode, queue depths, disk, CPU temperature, and the full
+  `health` object described above. The server or watcher should alert on
+  missed heartbeats and on `health.status` becoming `error`.
 
 ## Development without a Pi
 

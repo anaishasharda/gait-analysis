@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import bench
+from . import health as health_mod
 from .camera import open_source
 from .recorder import BackgroundWriter, ClipWriter
 from .settings import Settings
@@ -42,7 +43,6 @@ from .uploader import UploadError, Uploader, next_retry_delay
 
 log = logging.getLogger("gaitedge")
 
-HEARTBEAT_EVERY_S = 300
 PRUNE_EVERY_S = 600
 
 
@@ -76,6 +76,26 @@ class Agent:
         self.lens_session = None
         self.lens_result: Optional[dict] = None
         self._reset_trigger = False
+        self._started_wall = time.time()
+        self._started_mono = time.monotonic()
+        self._last_frame_mono: Optional[float] = None
+        self._last_frame_wall: Optional[float] = None
+        self._frame_times: collections.deque = collections.deque()
+        self._camera_info: Optional[dict] = None
+        self._trigger = None
+        self._analysis_failures = 0
+        self._last_analysis_error: Optional[str] = None
+        self._camera_stale_logged = False
+        self._health_state = self._load_health_state()
+        starts = [float(t) for t in self._health_state.get("recent_starts", [])
+                  if self._started_wall - float(t) <= 600]
+        starts.append(self._started_wall)
+        self._health_state["recent_starts"] = starts
+        self._camera_opened_mono: Optional[float] = None
+        self._disk_cache = None
+        self._last_health_write = 0.0
+        self._write_health_state(force=True)
+        self._health_cache: Optional[tuple[float, dict]] = None
 
     # -- service -------------------------------------------------------------
     def run(self, max_clips: Optional[int] = None) -> int:
@@ -94,7 +114,8 @@ class Agent:
         self._start_preview()
 
         workers = [threading.Thread(target=self._worker_loop, name="worker", daemon=True),
-                   threading.Thread(target=self._upload_loop, name="uploader", daemon=True)]
+                   threading.Thread(target=self._upload_loop, name="uploader", daemon=True),
+                   threading.Thread(target=self._watchdog_loop, name="watchdog", daemon=True)]
         for t in workers:
             t.start()
         try:
@@ -206,6 +227,7 @@ class Agent:
                 "recording_s": recording_s or 0.0, "motion": self._motion,
                 "queue": self.spool.counts(), "last_result": self._last_result,
                 "calibrating": self.lens_session is not None,
+                "health": self.health_status(),
                 "recording_status": self.recording_status()}
 
     def _drain(self, timeout_s: float = 3600.0) -> None:
@@ -248,14 +270,30 @@ class Agent:
         log.info("camera %s: %dx%d @ %g fps", s["camera.backend"], source.width,
                  source.height, source.fps)
         trigger = self._make_trigger()
+        self._trigger = trigger
+        self._camera_info = {"backend": s["camera.backend"], "width": source.width,
+                             "height": source.height, "fps": source.fps,
+                             "configured_width": s["camera.width"],
+                             "configured_height": s["camera.height"],
+                             "configured_fps": s["camera.fps"],
+                             "sensor_mode": s["camera.sensor_mode"],
+                             "rotate": s["camera.rotate"]}
         writer: Optional[BackgroundWriter] = None
         job: Optional[Job] = None
         self._paused_for_disk = False
+        self._camera_opened_mono = time.monotonic()
         self._camera_running = True
         try:
             for image, t in source.frames():
                 if self.stop.is_set():
                     break
+                now_mono = time.monotonic()
+                self._last_frame_mono = now_mono
+                self._last_frame_wall = time.time()
+                self._camera_stale_logged = False
+                self._frame_times.append(now_mono)
+                while self._frame_times and now_mono - self._frame_times[0] > 10:
+                    self._frame_times.popleft()
                 if self.frame_size is None:
                     self.frame_size = (int(image.shape[1]), int(image.shape[0]))
                 session = self.lens_session
@@ -274,11 +312,16 @@ class Agent:
                     continue
                 if self._reset_trigger and writer is None:
                     trigger = self._make_trigger()
+                    self._trigger = trigger
                     self._reset_trigger = False
                 event = trigger.feed(image, t)
                 self._motion = getattr(trigger, "last_moving_frac", None)
                 self._motion_outside = getattr(
                     trigger, "last_outside_moving_frac", None)
+                if (self._motion is not None
+                        and self._motion >= float(s["trigger.min_moving_frac"])):
+                    self._health_state["last_motion_at"] = time.time()
+                    self._write_health_state()
                 if self._preview is not None:
                     region_points = getattr(trigger, "region_points", ())
                     self._preview.offer(
@@ -414,7 +457,22 @@ class Agent:
         if self.stop.is_set():
             return  # left in processing; recovered on the next start
         if not ok:
-            raise RuntimeError("analysis process failed; see the service log")
+            attempts = int(job.data.get("analysis_attempts", 0)) + 1
+            job.data["analysis_attempts"] = attempts
+            self._analysis_failures += 1
+            self._last_analysis_error = (
+                f"{job.id}: analysis failed or timed out (attempt {attempts})")
+            max_attempts = int(self.settings["health.max_analysis_attempts"])
+            if attempts < max_attempts:
+                job.note("analysis failed; will retry", attempts=attempts)
+                job.save()
+                self.spool.move(job, "pending", "analysis retry queued",
+                                attempts=attempts)
+                log.warning("%s analysis failed; retry %d of %d queued",
+                            job.id, attempts + 1, max_attempts)
+                return
+            raise RuntimeError(
+                f"analysis failed {attempts} times; quarantined in failed")
 
         result = json.loads((job.dir / "result.json").read_text(encoding="utf-8"))
         job.data["processed_on"] = "device"
@@ -435,6 +493,8 @@ class Agent:
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
             shutil.rmtree(job.dir, ignore_errors=True)
             return
+        self._health_state["last_walk_at"] = time.time()
+        self._write_health_state(force=True)
         log.info("%s analysed in %.0f s: %s", job.id, job.data["analysis_s"],
                  result["summary"]["headline"])
         self._last_result = f"{time.strftime('%H:%M')} {result['summary']['headline']}"
@@ -457,9 +517,21 @@ class Agent:
         with open(job.dir / "analysis.log", "w", encoding="utf-8") as logfile:
             self._child = subprocess.Popen(cmd, stdout=logfile, stderr=subprocess.STDOUT,
                                            env=env, **kwargs)
+            deadline = time.monotonic() + float(
+                self.settings["health.analysis_timeout_s"])
             while self._child.poll() is None:
                 if self.stop.wait(1.0):
                     self._child.terminate()
+                    return False
+                if time.monotonic() >= deadline:
+                    log.error("analysis of %s timed out after %.0f s; killing it",
+                              job.id, float(self.settings["health.analysis_timeout_s"]))
+                    self._child.terminate()
+                    try:
+                        self._child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self._child.kill()
+                        self._child.wait(timeout=10)
                     return False
         return self._child.returncode == 0 and (job.dir / "result.json").exists()
 
@@ -474,9 +546,15 @@ class Agent:
                                            keep_days=float(self.settings["storage.keep_days"]))
                 if removed:
                     log.info("pruned %d finished jobs", len(removed))
-            if now - last_heartbeat > HEARTBEAT_EVERY_S:
+            if (time.monotonic() - self._started_mono
+                    >= float(self.settings["health.startup_grace_s"])
+                    and now - last_heartbeat > float(self.settings["health.heartbeat_s"])):
                 last_heartbeat = now
-                self.uploader.heartbeat(self._heartbeat())
+                heartbeat = self._heartbeat()
+                self._write_status(self._status.get("state", "watching"),
+                                   health=heartbeat["health"])
+                self.uploader.heartbeat(heartbeat)
+                self._ping_health(heartbeat["health"])
             job = self.spool.next("upload") if self.uploader.configured else None
             if job is None:
                 self.stop.wait(3.0)
@@ -506,6 +584,206 @@ class Agent:
         self.spool.move(job, "done", "uploaded", walk_id=reply.get("walk_id"))
         log.info("%s uploaded", job.id)
 
+    # -- health ----------------------------------------------------------------
+    def _load_health_state(self) -> dict:
+        path = self.settings.root / "health.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("first_seen_at", time.time())
+                return data
+        except (OSError, ValueError):
+            pass
+        return {"first_seen_at": time.time(), "last_motion_at": None,
+                "last_walk_at": None}
+
+    def _write_health_state(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_health_write < 60:
+            return
+        self._last_health_write = now
+        try:
+            self.settings.root.mkdir(parents=True, exist_ok=True)
+            path = self.settings.root / "health.json"
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._health_state), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _watchdog_loop(self) -> None:
+        while not self.stop.wait(1.0):
+            if not self._camera_running:
+                continue
+            if self.settings["camera.backend"] == "file":
+                continue
+            reference = self._last_frame_mono or self._camera_opened_mono
+            if reference is None:
+                continue
+            age = time.monotonic() - reference
+            stale_s = float(self.settings["health.camera_stale_s"])
+            if self._last_frame_mono is None:
+                stale_s += 30  # startup grace for a camera that never frames
+            if age <= stale_s:
+                continue
+            if not self._camera_stale_logged:
+                log.error("camera stale: no frame for %.0f s", age)
+                self._camera_stale_logged = True
+                self._write_status("camera stale", health=self.health_status())
+            if self.settings["health.camera_stale_action"] == "restart":
+                # Depends on systemd's default KillMode=control-group to stop
+                # any analysis child with the service; an in-progress clip is
+                # recovered from the spool on the next start.
+                log.error("exiting so the service manager restarts gaitedge")
+                os._exit(70)
+
+    def health_status(self, now_wall: Optional[float] = None,
+                      now_mono: Optional[float] = None) -> dict:
+        now_wall = time.time() if now_wall is None else now_wall
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        # The live view polls status every second; disk and queue scans are
+        # not free on a Pi with many stored walks.
+        if (self._health_cache is not None
+                and now_mono - self._health_cache[0] < 5):
+            return self._health_cache[1]
+        issues = []
+        frame_age = (now_mono - self._last_frame_mono
+                     if self._last_frame_mono is not None else None)
+        stale_s = float(self.settings["health.camera_stale_s"])
+        if self._camera_running and frame_age is not None and frame_age > stale_s:
+            issues.append(health_mod.issue(
+                "camera_stale", "error",
+                f"no camera frame for {frame_age:.0f} s"))
+        elif (self._camera_running and frame_age is None
+              and self._camera_opened_mono is not None
+              and now_mono - self._camera_opened_mono > stale_s + 30):
+            issues.append(health_mod.issue(
+                "camera_stale", "error",
+                "camera opened but has never delivered a frame"))
+        elif not self._camera_running:
+            uptime = now_mono - self._started_mono
+            if uptime > float(self.settings["health.startup_grace_s"]):
+                issues.append(health_mod.issue(
+                    "camera_off", "error", "camera is not running"))
+            elif self._status.get("state") != "starting":
+                issues.append(health_mod.issue(
+                    "camera_off", "warning", "camera is not running"))
+        recent_starts = [float(t) for t in self._health_state.get("recent_starts", [])
+                         if now_wall - float(t) <= 600]
+        if len(recent_starts) >= 3:
+            issues.append(health_mod.issue(
+                "restart_loop", "error",
+                f"service restarting repeatedly ({len(recent_starts)} starts in 10 minutes)"))
+
+        actual_fps = None
+        if len(self._frame_times) >= 2:
+            span = self._frame_times[-1] - self._frame_times[0]
+            if span > 0:
+                actual_fps = (len(self._frame_times) - 1) / span
+        camera = dict(self._camera_info or {})
+        camera.update({"frame_age_s": round(frame_age, 1) if frame_age is not None else None,
+                       "actual_fps": round(actual_fps, 1) if actual_fps else None,
+                       "last_frame_at": _iso(self._last_frame_wall)})
+        configured_fps = float(self.settings["camera.fps"])
+        if actual_fps and actual_fps < 0.9 * configured_fps:
+            issues.append(health_mod.issue(
+                "camera_fps_low", "warning",
+                f"camera delivering {actual_fps:.1f} fps, configured {configured_fps:g}"))
+        if camera and (camera.get("width") != camera.get("configured_width")
+                       or camera.get("height") != camera.get("configured_height")):
+            # Rotated cameras legitimately swap width and height.
+            if int(self.settings["camera.rotate"]) not in (90, 270):
+                issues.append(health_mod.issue(
+                    "camera_size_mismatch", "warning",
+                    "camera picture size differs from settings"))
+
+        if self._disk_cache is not None and now_mono - self._disk_cache[0] < 60:
+            disk_free_gb, disk_used_gb = self._disk_cache[1], self._disk_cache[2]
+        else:
+            try:
+                disk_free_gb = shutil.disk_usage(self.settings.root).free / 1e9
+            except OSError:
+                disk_free_gb = None
+            disk_used_gb = self.spool.disk_used_gb()
+            self._disk_cache = (now_mono, disk_free_gb, disk_used_gb)
+        if disk_free_gb is not None and disk_free_gb < float(
+                self.settings["health.disk_free_min_gb"]):
+            issues.append(health_mod.issue(
+                "disk_low", "error",
+                f"only {disk_free_gb:.1f} GB free on the device"))
+        if self._paused_for_disk:
+            issues.append(health_mod.issue(
+                "recording_paused_disk", "error",
+                "recording paused: storage allowance full of undelivered walks"))
+
+        clock = health_mod.clock_synchronized()
+        if clock is False:
+            issues.append(health_mod.issue(
+                "clock_not_synchronized", "warning",
+                "device clock is not synchronized; dates and baselines may be wrong"))
+
+        try:
+            from . import geometry
+            calibration = geometry.describe(self.settings)
+        except Exception as exc:  # noqa: BLE001
+            calibration = {"error": str(exc)}
+        for key, value in calibration.items():
+            if isinstance(value, str) and ("not used" in value or "unreadable" in value):
+                issues.append(health_mod.issue(
+                    f"calibration_{key}", "warning", f"{key}: {value}"))
+
+        counts = self.spool.counts()
+        oldest_pending_s = None
+        pending = self.spool.jobs("pending") + self.spool.jobs("processing")
+        ages = []
+        for job in pending:
+            created = _parse_time(job.data.get("created_at"))
+            if created:
+                ages.append(now_wall - created)
+        if ages:
+            oldest_pending_s = max(ages)
+            if oldest_pending_s > 3600:
+                issues.append(health_mod.issue(
+                    "analysis_backlog", "warning",
+                    f"oldest waiting walk is {oldest_pending_s / 3600:.1f} h old"))
+        if self._last_analysis_error:
+            issues.append(health_mod.issue(
+                "analysis_failure", "warning", self._last_analysis_error))
+
+        last_motion = self._health_state.get("last_motion_at")
+        no_motion_s = (now_wall - float(last_motion) if last_motion
+                       else now_wall - float(self._health_state.get(
+                           "first_seen_at", now_wall)))
+        alert_s = self.settings.get("health.no_motion_alert_s")
+        if alert_s and self.settings["trigger.mode"] == "motion" and no_motion_s > float(alert_s):
+            issues.append(health_mod.issue(
+                "no_motion", "warning",
+                f"no motion seen for {no_motion_s / 3600:.1f} h"))
+
+        trigger = self._trigger
+        result = {
+            "status": health_mod.overall(issues),
+            "issues": issues,
+            "uptime_s": round(now_mono - self._started_mono, 1),
+            "camera": camera,
+            "disk_free_gb": round(disk_free_gb, 2) if disk_free_gb is not None else None,
+            "disk_used_gb": round(disk_used_gb, 2),
+            "queue": counts,
+            "oldest_pending_s": round(oldest_pending_s, 1) if oldest_pending_s else None,
+            "clock_synchronized": clock,
+            "calibration": calibration,
+            "last_motion_at": _iso(last_motion),
+            "no_motion_s": round(no_motion_s, 1),
+            "last_walk_at": _iso(self._health_state.get("last_walk_at")),
+            "lighting_resets": getattr(trigger, "lighting_resets", 0),
+            "possible_camera_bumps": getattr(trigger, "possible_camera_bumps", 0),
+            "analysis_failures_since_start": self._analysis_failures,
+            "clips_since_start": self.clips,
+            "too_short_since_start": self.too_short,
+        }
+        self._health_cache = (now_mono, result)
+        return result
+
     # -- status ----------------------------------------------------------------
     def _heartbeat(self) -> dict:
         from . import __version__
@@ -515,17 +793,47 @@ class Agent:
             temp = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000.0
         except (OSError, ValueError):
             pass
+        health = self.health_status()
         return {
             "device": self.settings.describe(),
             "version": __version__,
             "state": self._status.get("state"),
             "processing_mode": self.processing_mode(),
-            "queue": self.spool.counts(),
-            "disk_used_gb": round(self.spool.disk_used_gb(), 2),
-            "disk_free_gb": round(shutil.disk_usage(self.settings.root).free / 1e9, 1),
+            "queue": health["queue"],
+            "disk_used_gb": health["disk_used_gb"],
+            "disk_free_gb": health["disk_free_gb"],
             "cpu_temp_c": temp,
+            "health": health,
             "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
+
+    def _ping_health(self, health: dict) -> bool:
+        """Ping a Healthchecks-style watcher, if configured.
+
+        This is deliberately separate from the server heartbeat: no upload
+        token, no full health payload, no resident data. Serious errors use
+        the /fail URL; warnings still ping success so they do not page anyone,
+        while the body records the warning status and issue codes for the log.
+        """
+        base = (self.settings.get("health.ping_url") or "").rstrip("/")
+        if not base:
+            return False
+        if base.endswith("/fail"):
+            base = base[:-5]
+        url = base + "/fail" if health.get("status") == "error" else base
+        codes = ",".join(i.get("code", "") for i in health.get("issues", []))
+        body = f"device={self.settings.device_id} status={health.get('status')} issues={codes}"
+        try:
+            import requests
+
+            response = requests.post(
+                url, data=body.encode("utf-8"),
+                headers={"Content-Type": "text/plain"},
+                timeout=float(self.settings["health.ping_timeout_s"]))
+            return response.ok
+        except Exception:  # noqa: BLE001 - watcher unreachable is not a device fault
+            log.warning("health ping failed", exc_info=True)
+            return False
 
     def _write_status(self, state: str, **extra) -> None:
         self._status = {"state": state, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **extra}
@@ -588,3 +896,18 @@ def _draw_motion_region(image, scale: float, points) -> None:
     cv2.polylines(image, [polygon], True, (60, 220, 255), 2, cv2.LINE_AA)
     cv2.putText(image, "motion region", tuple(polygon[0] + (8, 24)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (60, 220, 255), 2, cv2.LINE_AA)
+
+
+def _iso(epoch) -> Optional[str]:
+    if not epoch:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(float(epoch)))
+
+
+def _parse_time(value) -> Optional[float]:
+    if not value:
+        return None
+    try:
+        return time.mktime(time.strptime(str(value), "%Y-%m-%dT%H:%M:%S%z"))
+    except (ValueError, OverflowError):
+        return None

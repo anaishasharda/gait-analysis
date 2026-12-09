@@ -51,6 +51,7 @@ PAGE = """<!doctype html>
     <span id="device" class="muted"></span>
     <span id="state" class="pill watch">connecting…</span>
     <span id="recmode" class="pill" title=""></span>
+    <span id="health" class="pill watch" title=""></span>
     <span id="motion" class="muted"></span>
     <span id="queue" class="muted"></span>
     <span id="last" class="muted"></span>
@@ -83,6 +84,12 @@ async function poll(){
                               :'recording off · manual';
       rm.title=r.detail;
     }else{rm.textContent='';}
+    const h=s.health, hp=document.getElementById('health');
+    if(h){
+      hp.className='pill '+(h.status==='ok'?'on':h.status==='error'?'paused':'off');
+      hp.textContent='health '+h.status;
+      hp.title=(h.issues||[]).map(i=>i.message).join('\n');
+    }else{hp.textContent='';}
     document.getElementById('motion').textContent=
       s.motion==null?'':'motion '+(100*s.motion).toFixed(1)+'%';
     const q=s.queue||{};
