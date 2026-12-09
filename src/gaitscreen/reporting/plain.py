@@ -381,6 +381,14 @@ def _verdict(result, cards: list[MetricCard], n_measured: int,
     # Verdict logic uses the flag-derived statuses, not the cards' display
     # statuses: a trend-only metric shows "Trend only" on its card but its
     # flags must still drive (or be held back from) the headline.
+    diagnostics = getattr(result, "diagnostics", None)
+    if getattr(diagnostics, "no_coherent_person", False):
+        return (
+            "This video could not be measured",
+            "No coherent walking person was found in the recording, so gait "
+            "measurements were withheld. The feedback below says what to change.",
+            "insufficient",
+        )
     if n_measured == 0:
         return (
             "This video could not be measured",

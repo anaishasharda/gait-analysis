@@ -11,7 +11,10 @@ import pytest
 from gaitscreen.features.session import analyse
 from gaitscreen.io.video import CameraMotion
 from gaitscreen.pose.schema import PL, SIDE_LANDMARKS
-from gaitscreen.quality.diagnostics import diagnose
+from gaitscreen.pipeline import analyse_extraction
+from gaitscreen.quality.diagnostics import _check_coherent_person, diagnose
+from gaitscreen.reporting.plain import summarise
+from gaitscreen.types import CORE_METRICS
 from fixtures.extraction import build_extraction
 
 
@@ -210,6 +213,69 @@ def test_low_frame_rate_is_minor_not_blocking(cfg):
     assert diagnostic.severity == "minor", (
         "a low frame rate degrades one metric; it does not stop the measurement"
     )
+
+
+def test_impossible_anatomy_is_no_coherent_person(cfg):
+    """An empty-room hallucination can put the nose below the ankles."""
+    extraction, _ = build_extraction(cfg, **_clean(cfg))
+    extraction.subject_px_height = -53.0
+
+    report = diagnose(extraction, analyse(extraction, cfg), cfg)
+
+    assert report.no_coherent_person
+    diagnostic = next(d for d in report.diagnostics
+                      if d.code == "no_coherent_person")
+    assert diagnostic.severity == "blocker"
+    assert diagnostic.measured["impossible_anatomy"] is True
+    assert "nose was at or below the ankles" in diagnostic.detail
+
+
+def test_person_gate_needs_three_independent_failures(cfg):
+    """One or two weak signals can still be a real, imperfect recording."""
+    section = cfg.section("diagnostics")
+    base = {
+        "detection_rate": 0.39,
+        "fully_visible_frac": 0.42,
+        "subject_height_frac": 0.50,
+        "identity_jumps": 0,
+        "camera_shake_frac": 0.0,
+    }
+    assert _check_coherent_person(None, None, None, None, None,
+                                  section, dict(base)) is None
+
+    empty_room = {
+        **base,
+        "subject_height_frac": -0.07,
+        "identity_jumps": 2,
+        "camera_shake_frac": 0.25,
+    }
+    diagnostic = _check_coherent_person(None, None, None, None, None,
+                                        section, dict(empty_room))
+    assert diagnostic is not None
+    assert diagnostic.code == "no_coherent_person"
+    assert len(diagnostic.measured["failed_checks"]) == 5
+
+
+def test_no_coherent_person_withholds_all_gait_results(cfg):
+    extraction, _ = build_extraction(cfg, **_clean(cfg))
+    extraction.subject_px_height = -53.0
+
+    result = analyse_extraction(extraction, cfg, user_id="u")
+    summary = summarise(result, cfg)
+
+    assert result.diagnostics.no_coherent_person
+    assert all(result.metrics.value(metric) is None for metric in CORE_METRICS)
+    assert result.metrics.cadence_spm is None
+    assert result.metrics.n_strides_valid == 0
+    assert result.analysis.cycle_summary["n_valid"] == 0
+    assert result.analysis.events == []
+    assert result.analysis.cycles == []
+    assert result.quality.score == 0.0
+    assert result.quality.low_confidence
+    assert all(flag.trigger == "quality" for flag in result.flags.flags)
+    assert summary.tone == "insufficient"
+    assert summary.headline == "This video could not be measured"
+    assert summary.n_measured == 0
 
 
 # --------------------------------------------------------------------------

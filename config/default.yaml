@@ -231,6 +231,19 @@ diagnostics:
   # features.min_strides_for_cv but expressed as recording advice.
   min_strides_target: 10
   target_fps: 50
+  # A pose model will sometimes invent a body on furniture, especially while
+  # the camera moves. No single weak signal proves that happened: a real
+  # person may enter late, be partly out of frame, or be filmed handheld.
+  # Reject the clip as no coherent walking person only when the tracked
+  # anatomy is impossible (median nose at or below the ankles) or at least
+  # three independent coherence checks fail together.
+  person_gate:
+    min_detection_rate: 0.60
+    min_fully_visible_frac: 0.60
+    min_subject_height_frac: 0.10
+    max_identity_jumps: 1
+    max_camera_shake_frac: 0.10
+    min_failed_checks: 3
 
 flagging:
   # --- Absolute thresholds (ILLUSTRATIVE -- review before deployment) ---

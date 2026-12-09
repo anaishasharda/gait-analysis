@@ -115,6 +115,9 @@ def result_to_dict(result, cfg) -> dict:
     plain = summarise(result, cfg)
     n_valid = int(analysis.cycle_summary.get("n_valid", 0) or 0)
     measured = [c for c in plain.cards if c.measured]
+    no_coherent_person = bool(
+        getattr(result.diagnostics, "no_coherent_person", False)
+    )
 
     return _clean({
         "schema": "gaitedge.result/2",
@@ -127,7 +130,10 @@ def result_to_dict(result, cfg) -> dict:
             "drop_rate_pct": info.drop_rate_pct,
         },
         "summary": {
-            "is_walk": bool(n_valid > 0 and measured),
+            "is_walk": bool(n_valid > 0 and measured
+                            and plain.tone != "insufficient"
+                            and not no_coherent_person),
+            "no_coherent_person": no_coherent_person,
             "headline": plain.headline,
             "detail": plain.sub_headline,
             "tone": plain.tone,

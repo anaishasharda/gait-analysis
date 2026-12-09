@@ -38,8 +38,8 @@ from .quality.diagnostics import RecordingReport, diagnose
 from .quality.score import score_session
 from .storage.artifacts import SessionArtifacts
 from .storage.repository import SessionRecord, SessionRepository, make_session_id
-from .types import (PixelSeries, QualityReport, RawLandmarks, SpeedFeasibility,
-                    VideoInfo)
+from .types import (CORE_METRICS, PixelSeries, QualityReport, RawLandmarks,
+                    SpeedFeasibility, VideoInfo)
 from .version import ALGO_VERSION
 
 
@@ -264,15 +264,18 @@ def analyse_extraction(
         n_passes=analysis.metrics.n_passes if coronal else None,
         declared_device=declared_device,
     )
+    # Diagnostics describe the *recording*, and the most useful of them (how
+    # many strides survived) is only known once segmentation has been
+    # attempted. They run before flagging so a hallucinated body can be
+    # rejected before any metric is compared with a threshold or baseline.
+    recording = diagnose(extraction, analysis, cfg)
+    if recording.no_coherent_person:
+        _reject_no_coherent_person(analysis, quality)
     flags = evaluate_flags(
         analysis.metrics, quality,
         history if history is not None else pd.DataFrame(), cfg,
         view_kind=analysis.view.kind if analysis.view else None,
     )
-    # Diagnostics run last: they describe the *recording*, and the most useful
-    # of them (how many strides survived) is only known once segmentation has
-    # been attempted.
-    recording = diagnose(extraction, analysis, cfg)
 
     return SessionResult(
         extraction=extraction,
@@ -285,6 +288,53 @@ def analyse_extraction(
         session_id=make_session_id(user_id, session_date, str(extraction.info.path)),
         assistive_device=quality.assistive_device,
         notes=flags.baseline_notes,
+    )
+
+
+def _reject_no_coherent_person(analysis: SessionAnalysis,
+                               quality: QualityReport) -> None:
+    """Withhold every gait result from a clip with no coherent person.
+
+    The segmentation layer can find cycles in furniture landmarks. Keeping
+    those numbers as low-confidence metrics would still let them reach cards,
+    baselines, identity matching, and uploads. They are therefore removed,
+    while the diagnostics retain the evidence for why the clip was rejected.
+    """
+    reason = (
+        "no coherent walking person was found in this recording, so gait "
+        "measurements were withheld"
+    )
+    metrics = analysis.metrics
+    for metric in (*CORE_METRICS, "step_time_asymmetry_pct"):
+        metrics.mark_unavailable(metric, reason)
+    metrics.stride_time_mean_s = None
+    metrics.stride_time_sd_s = None
+    metrics.n_strides_valid = 0
+    metrics.n_passes = 0
+    metrics.low_confidence_metrics.clear()
+    metrics.lower_bounds.clear()
+
+    rejected_cycles = int((analysis.cycle_summary or {}).get("n_valid", 0) or 0)
+    analysis.cycle_summary = {
+        **(analysis.cycle_summary or {}),
+        "n_valid": 0,
+        "rejected_no_coherent_person": rejected_cycles,
+    }
+    analysis.events = []
+    analysis.cycles = []
+    analysis.passes = []
+    analysis.range_of_motion = {}
+    analysis.event_agreement_ms = None
+    # Segmentation notes can quote the hallucinated cadence. Replace them so
+    # the rejected numbers do not reappear in an analysis-notes panel.
+    analysis.notes = [reason]
+
+    quality.score = 0.0
+    quality.low_confidence = True
+    quality.components["person_coherence"] = 0.0
+    quality.notes.append(
+        "no coherent walking person was found, so this recording is excluded "
+        "from measurement and personal baseline calculations"
     )
 
 

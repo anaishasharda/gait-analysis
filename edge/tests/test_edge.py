@@ -715,6 +715,35 @@ def test_walks_listing_marks_overdue_analysis_without_zero_backlog(settings_fact
     assert listing["backlog_s"] == 7
 
 
+def test_processor_never_calls_no_coherent_person_a_walk():
+    from types import SimpleNamespace
+
+    from gaitedge.processor import result_to_dict
+    from gaitscreen.config import Config
+    from gaitscreen.types import QualityReport, SessionMetrics
+
+    result = SimpleNamespace(
+        analysis=SimpleNamespace(
+            cycle_summary={"n_valid": 4}, view=None, passes=[object()],
+            events=[]),
+        extraction=SimpleNamespace(info=SimpleNamespace(
+            path="clip.mkv", width=1280, height=720, fps=30.0,
+            duration_s=13.0, dropped_frames=0, drop_rate_pct=0.0)),
+        metrics=SessionMetrics(cadence_spm=145.0),
+        quality=QualityReport(score=0.68, low_confidence=False),
+        flags=SimpleNamespace(flags=[]),
+        diagnostics=SimpleNamespace(
+            no_coherent_person=True, diagnostics=[]),
+        all_notes=[],
+    )
+
+    payload = result_to_dict(result, Config.load())
+
+    assert payload["summary"]["is_walk"] is False
+    assert payload["summary"]["no_coherent_person"] is True
+    assert payload["summary"]["tone"] == "insufficient"
+
+
 def test_manual_trigger_never_records_by_itself(settings_factory):
     from gaitedge.trigger import ManualTrigger, make_trigger
 

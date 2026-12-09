@@ -79,6 +79,10 @@ class RecordingReport:
     def is_clean(self) -> bool:
         return not self.diagnostics
 
+    @property
+    def no_coherent_person(self) -> bool:
+        return any(d.code == "no_coherent_person" for d in self.diagnostics)
+
     def codes(self) -> list[str]:
         return [d.code for d in self.diagnostics]
 
@@ -116,6 +120,8 @@ def diagnose(extraction, analysis, cfg: Config) -> RecordingReport:
         _check_walk_length,
         _check_frame_rate,
         _check_dropped_frames,
+        # Last: this combines measurements made by the checks above.
+        _check_coherent_person,
     )
 
     found: list[Diagnostic] = []
@@ -566,6 +572,94 @@ def _check_walk_length(extraction, analysis, series, raw, leg_px, cfg, out):
             "comparison trustworthy."
         ),
         measured={"strides_valid": n_valid, "strides_needed": needed},
+    )
+
+
+def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
+    """Reject a hallucinated body before its numbers can look like a walk.
+
+    MediaPipe always returns a body-shaped answer when it detects anything;
+    on furniture in a moving empty room, that answer can still produce gait
+    cycles. The individual warnings are not enough on their own, because a
+    real recording can legitimately have one or two of them. The gate therefore
+    requires either impossible upright anatomy or several independent failures
+    at once. This is a recording-validity decision, not a judgement about a
+    person.
+    """
+    detection_rate = float(out.get(
+        "detection_rate", getattr(raw, "detection_rate", 0.0)))
+    fully_visible = float(out.get("fully_visible_frac", 0.0))
+    height_frac = float(out.get("subject_height_frac", float("nan")))
+    identity_jumps = int(out.get("identity_jumps", 0) or 0)
+    camera_shake = out.get("camera_shake_frac")
+    camera_shake = float(camera_shake) if camera_shake is not None else None
+
+    min_detection = float(cfg.get("person_gate.min_detection_rate", 0.60))
+    min_visible = float(cfg.get("person_gate.min_fully_visible_frac", 0.60))
+    min_height = float(cfg.get("person_gate.min_subject_height_frac", 0.10))
+    max_jumps = int(cfg.get("person_gate.max_identity_jumps", 1))
+    max_shake = float(cfg.get("person_gate.max_camera_shake_frac", 0.10))
+    min_failed = int(cfg.get("person_gate.min_failed_checks", 3))
+
+    failed: list[str] = []
+    if detection_rate < min_detection:
+        failed.append(f"a pose was found in only {detection_rate:.0%} of frames")
+    if fully_visible < min_visible:
+        failed.append(
+            f"all gait joints were in frame in only {fully_visible:.0%} of frames"
+        )
+    if not np.isfinite(height_frac) or height_frac < min_height:
+        if np.isfinite(height_frac):
+            failed.append(
+                f"the tracked body height was {height_frac:.0%} of frame height"
+            )
+        else:
+            failed.append("the tracked body height could not be measured")
+    if identity_jumps > max_jumps:
+        failed.append(f"tracking jumped impossibly {identity_jumps} times")
+    if camera_shake is not None and camera_shake > max_shake:
+        failed.append(
+            f"the background moved across {camera_shake:.0%} of frame width"
+        )
+
+    impossible_anatomy = np.isfinite(height_frac) and height_frac <= 0
+    if not impossible_anatomy and len(failed) < min_failed:
+        return None
+
+    if impossible_anatomy:
+        reason = (
+            "the median tracked nose was at or below the ankles, which cannot "
+            "be an upright walking person"
+        )
+        if failed:
+            reason += "; also, " + "; ".join(failed)
+    else:
+        reason = "; ".join(failed)
+    out["person_gate_failed_checks"] = failed
+    return Diagnostic(
+        code="no_coherent_person",
+        severity="blocker",
+        title="No coherent walking person was found",
+        detail=(
+            "The pose tracker produced body-shaped landmarks, but they do not "
+            f"describe one coherent walking person: {reason}. Any gait numbers "
+            "from this clip would describe the tracking failure, not a walk, "
+            "so they have been withheld."
+        ),
+        fix=(
+            "Keep the camera fixed and record one person walking fully in "
+            "frame. If the room was empty, discard the clip; motion alone is "
+            "not a walk."
+        ),
+        measured={
+            "detection_rate": detection_rate,
+            "fully_visible_frac": fully_visible,
+            "subject_height_frac": height_frac,
+            "identity_jumps": identity_jumps,
+            "camera_shake_frac": camera_shake,
+            "failed_checks": failed,
+            "impossible_anatomy": bool(impossible_anatomy),
+        },
     )
 
 
