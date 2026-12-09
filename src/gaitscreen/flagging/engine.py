@@ -107,18 +107,27 @@ def evaluate(
         )
 
     if quality.low_confidence:
+        if getattr(quality, "low_confidence_reason", None) == "visibility_retry":
+            message = (
+                "This walk was recovered at a lower landmark-visibility "
+                "threshold. The numbers below should be treated as "
+                "provisional, and this session is excluded from this "
+                "person's baseline."
+            )
+        else:
+            message = (
+                f"Recording quality scored {quality.score:.2f}, below the "
+                "threshold for reliable measurement. The numbers below should "
+                "be treated as provisional, and this session is excluded from "
+                "this person's baseline."
+            )
         result.flags.append(
             Flag(
                 code="low_data_quality",
                 metric="quality_score",
                 severity="moderate",
                 trigger="quality",
-                message=(
-                    f"Recording quality scored {quality.score:.2f}, below the "
-                    "threshold for reliable measurement. The numbers below should "
-                    "be treated as provisional, and this session is excluded from "
-                    "this person's baseline."
-                ),
+                message=message,
                 detail={"score": quality.score, **{
                     k: v for k, v in quality.components.items()
                 }},

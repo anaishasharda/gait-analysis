@@ -433,4 +433,33 @@ def test_lower_visibility_retry_recovers_real_strides(cfg):
 
     assert result.metrics.n_strides_valid > 0
     assert not result.diagnostics.no_coherent_person
+    assert result.quality.low_confidence
+    assert result.quality.low_confidence_reason == "visibility_retry"
+    assert result.quality.components["visibility_retry"] == 0.0
+    assert any("excluded from personal baseline" in note
+               for note in result.quality.notes)
+    assert any("trend-only" in caveat
+               for caveat in result.metrics.low_confidence_metrics.values())
+    assert any(flag.code == "low_data_quality"
+               and "lower landmark-visibility" in flag.message
+               for flag in result.flags.flags)
     assert any("retried at 0.3" in note for note in result.notes)
+
+
+def test_person_gate_thresholds_come_from_config(cfg):
+    """Changing a failed-band limit in config changes the gate decision."""
+    measurements = _person_gate_measurements(
+        person_order_frac=0.40,
+        person_height_leg_ratio=1.10,
+        detection_rate=0.30,
+        fully_visible_frac=0.30,
+    )
+    section = cfg.section("diagnostics")
+    assert _check_coherent_person(
+        None, None, None, None, None, section, dict(measurements)) is not None
+
+    relaxed = cfg.with_overrides({
+        "diagnostics": {"person_gate": {"incoherent_order_frac": 0.30}}
+    }).section("diagnostics")
+    assert _check_coherent_person(
+        None, None, None, None, None, relaxed, dict(measurements)) is None

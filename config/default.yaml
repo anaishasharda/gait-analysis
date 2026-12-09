@@ -56,7 +56,9 @@ landmarks:
   # lower threshold. Loose clothing, occlusion and a small subject can put
   # real ankles between 0.3 and 0.5; the retry is accepted only if it finds
   # strides and the person-coherence gate still passes, so normal walks keep
-  # the stricter, already-tested path.
+  # the stricter, already-tested path. A recovered walk is low-confidence
+  # and excluded from baselines until retried walks have been compared with
+  # normal-threshold walks.
   retry_visibility_threshold: 0.3
   # Gaps longer than this are NOT interpolated; the series is split into
   # separate analysis segments instead.
@@ -249,20 +251,44 @@ diagnostics:
   # This cannot distinguish a real walker from a sufficiently clear walker on
   # a television, poster or mirror; that needs scene context, not pose alone.
   person_gate:
+    # Recording-level failures. These are weak evidence on their own because
+    # motion-triggered clips include pre-roll and a still tail.
     min_detection_rate: 0.60
     min_fully_visible_frac: 0.60
     min_subject_height_frac: 0.10
     max_identity_jumps: 1
     max_camera_shake_frac: 0.10
     min_failed_checks: 3
+    min_anatomy_frames: 10
+    # Coherent band: anatomy inside all of these is trusted as a real body,
+    # even when the recording-level checks above fail.
     coherent_order_frac: 0.80
-    incoherent_order_frac: 0.50
-    min_height_leg_ratio: 1.35
-    max_height_leg_ratio: 2.60
-    min_trunk_leg_ratio: 0.35
-    max_trunk_leg_ratio: 1.05
-    max_ankle_separation_leg: 1.80
+    coherent_min_height_leg_ratio: 1.35
+    coherent_max_height_leg_ratio: 2.60
+    coherent_min_trunk_leg_ratio: 0.35
+    coherent_max_trunk_leg_ratio: 1.05
+    coherent_max_ankle_separation_leg: 1.50
     max_identity_jumps_coherent: 3
+    # Failed band: outside any of these is one anatomy failure. Two anatomy
+    # failures reject the clip even if detection looks clean.
+    incoherent_order_frac: 0.50
+    failed_min_height_leg_ratio: 1.0
+    failed_max_height_leg_ratio: 3.2
+    failed_min_trunk_leg_ratio: 0.20
+    failed_max_trunk_leg_ratio: 1.25
+    failed_max_ankle_separation_leg: 1.80
+    max_height_iqr_ratio: 0.65
+    max_leg_iqr_ratio: 0.45
+    # Impossible band: either one rejects the clip by itself.
+    impossible_order_frac: 0.25
+    impossible_height_leg_ratio: 0.50
+    # Motion checks, applied when gait cycles were reported.
+    motion_min_ankle_separation_iqr_leg: 0.04
+    motion_min_hip_travel_leg_lengths: 0.30
+    motion_min_size_change: 0.10
+    min_cycles_for_motion_checks: 4
+    min_longest_detected_s_for_cycles: 0.80
+    max_event_disagreement_frac: 0.40
 
 flagging:
   # --- Absolute thresholds (ILLUSTRATIVE -- review before deployment) ---

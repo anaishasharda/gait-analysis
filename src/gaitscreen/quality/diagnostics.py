@@ -711,12 +711,50 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
     min_failed = int(cfg.get("person_gate.min_failed_checks", 3))
     coherent_order = float(cfg.get("person_gate.coherent_order_frac", 0.80))
     incoherent_order = float(cfg.get("person_gate.incoherent_order_frac", 0.50))
-    min_height_leg = float(cfg.get("person_gate.min_height_leg_ratio", 1.35))
-    max_height_leg = float(cfg.get("person_gate.max_height_leg_ratio", 2.60))
-    min_trunk_leg = float(cfg.get("person_gate.min_trunk_leg_ratio", 0.35))
-    max_trunk_leg = float(cfg.get("person_gate.max_trunk_leg_ratio", 1.05))
-    max_ankle_sep = float(cfg.get(
-        "person_gate.max_ankle_separation_leg", 1.80))
+    min_anatomy_frames = int(cfg.get("person_gate.min_anatomy_frames", 10))
+    coherent_min_height_leg = float(cfg.get(
+        "person_gate.coherent_min_height_leg_ratio",
+        cfg.get("person_gate.min_height_leg_ratio", 1.35)))
+    coherent_max_height_leg = float(cfg.get(
+        "person_gate.coherent_max_height_leg_ratio",
+        cfg.get("person_gate.max_height_leg_ratio", 2.60)))
+    coherent_min_trunk_leg = float(cfg.get(
+        "person_gate.coherent_min_trunk_leg_ratio",
+        cfg.get("person_gate.min_trunk_leg_ratio", 0.35)))
+    coherent_max_trunk_leg = float(cfg.get(
+        "person_gate.coherent_max_trunk_leg_ratio",
+        cfg.get("person_gate.max_trunk_leg_ratio", 1.05)))
+    coherent_max_ankle_sep = float(cfg.get(
+        "person_gate.coherent_max_ankle_separation_leg", 1.50))
+    failed_min_height_leg = float(cfg.get(
+        "person_gate.failed_min_height_leg_ratio", 1.0))
+    failed_max_height_leg = float(cfg.get(
+        "person_gate.failed_max_height_leg_ratio", 3.2))
+    failed_min_trunk_leg = float(cfg.get(
+        "person_gate.failed_min_trunk_leg_ratio", 0.20))
+    failed_max_trunk_leg = float(cfg.get(
+        "person_gate.failed_max_trunk_leg_ratio", 1.25))
+    failed_max_ankle_sep = float(cfg.get(
+        "person_gate.failed_max_ankle_separation_leg",
+        cfg.get("person_gate.max_ankle_separation_leg", 1.80)))
+    max_height_iqr = float(cfg.get("person_gate.max_height_iqr_ratio", 0.65))
+    max_leg_iqr = float(cfg.get("person_gate.max_leg_iqr_ratio", 0.45))
+    impossible_order = float(cfg.get(
+        "person_gate.impossible_order_frac", 0.25))
+    impossible_height_leg = float(cfg.get(
+        "person_gate.impossible_height_leg_ratio", 0.50))
+    motion_min_ankle_iqr = float(cfg.get(
+        "person_gate.motion_min_ankle_separation_iqr_leg", 0.04))
+    motion_min_hip_travel = float(cfg.get(
+        "person_gate.motion_min_hip_travel_leg_lengths", 0.30))
+    motion_min_size_change = float(cfg.get(
+        "person_gate.motion_min_size_change", 0.10))
+    min_cycles_motion = int(cfg.get(
+        "person_gate.min_cycles_for_motion_checks", 4))
+    min_longest_detected = float(cfg.get(
+        "person_gate.min_longest_detected_s_for_cycles", 0.80))
+    max_event_disagreement = float(cfg.get(
+        "person_gate.max_event_disagreement_frac", 0.40))
     max_jumps_coherent = int(cfg.get(
         "person_gate.max_identity_jumps_coherent", 3))
 
@@ -755,53 +793,53 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
         "person_longest_detected_s", float("nan")))
     anatomy_frames = int(out.get("person_anatomy_frames", 0) or 0)
     nose_frames = int(out.get("person_nose_frames", 0) or 0)
-    anatomy_available = anatomy_frames >= 10 and np.isfinite(order_frac)
+    anatomy_available = anatomy_frames >= min_anatomy_frames and np.isfinite(order_frac)
 
     anatomy_failed: list[str] = []
     if anatomy_available and order_frac < incoherent_order:
         anatomy_failed.append(
             "the shoulders, hips, knees and ankles were not in upright order "
             f"in {1 - order_frac:.0%} of tracked frames")
-    if nose_frames >= 10 and np.isfinite(nose_order) \
+    if nose_frames >= min_anatomy_frames and np.isfinite(nose_order) \
             and nose_order < incoherent_order:
         anatomy_failed.append(
             f"the nose was above the shoulders in only {nose_order:.0%} "
             "of tracked frames")
-    if np.isfinite(height_leg) and not 1.0 <= height_leg <= 3.2:
+    if np.isfinite(height_leg) and not failed_min_height_leg <= height_leg <= failed_max_height_leg:
         anatomy_failed.append(
             f"nose-to-ankle height was {height_leg:.2f} leg lengths")
-    if np.isfinite(trunk_leg) and not 0.20 <= trunk_leg <= 1.25:
+    if np.isfinite(trunk_leg) and not failed_min_trunk_leg <= trunk_leg <= failed_max_trunk_leg:
         anatomy_failed.append(
             f"trunk length was {trunk_leg:.2f} leg lengths")
-    if np.isfinite(ankle_p95) and ankle_p95 > max_ankle_sep:
+    if np.isfinite(ankle_p95) and ankle_p95 > failed_max_ankle_sep:
         anatomy_failed.append(
             f"the ankles separated by up to {ankle_p95:.1f} leg lengths")
     height_iqr = float(out.get("person_height_iqr_ratio", float("nan")))
-    if np.isfinite(height_iqr) and height_iqr > 0.65:
+    if np.isfinite(height_iqr) and height_iqr > max_height_iqr:
         anatomy_failed.append("the tracked body height changed implausibly")
     leg_iqr = float(out.get("person_leg_iqr_ratio", float("nan")))
-    if np.isfinite(leg_iqr) and leg_iqr > 0.45:
+    if np.isfinite(leg_iqr) and leg_iqr > max_leg_iqr:
         anatomy_failed.append("the tracked leg length changed implausibly")
 
     nose_coherent = (
-        nose_frames < 10 or not np.isfinite(nose_order)
+        nose_frames < min_anatomy_frames or not np.isfinite(nose_order)
         or nose_order >= coherent_order)
     height_coherent = (
         not np.isfinite(height_leg)
-        or min_height_leg <= height_leg <= max_height_leg)
+        or coherent_min_height_leg <= height_leg <= coherent_max_height_leg)
     coherent_anatomy = bool(
         anatomy_available
         and order_frac >= coherent_order
         and nose_coherent
         and height_coherent
         and np.isfinite(trunk_leg)
-        and min_trunk_leg <= trunk_leg <= max_trunk_leg
-        and (not np.isfinite(ankle_p95) or ankle_p95 <= 1.50)
+        and coherent_min_trunk_leg <= trunk_leg <= coherent_max_trunk_leg
+        and (not np.isfinite(ankle_p95) or ankle_p95 <= coherent_max_ankle_sep)
     )
     impossible_anatomy = bool(
         (np.isfinite(height_frac) and height_frac <= 0)
-        or (anatomy_available and order_frac <= 0.25)
-        or (np.isfinite(height_leg) and height_leg <= 0.50)
+        or (anatomy_available and order_frac <= impossible_order)
+        or (np.isfinite(height_leg) and height_leg <= impossible_height_leg)
     )
 
     summary = getattr(analysis, "cycle_summary", None) or {}
@@ -809,24 +847,24 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
     size_change = float(out.get("view_size_change", 0.0) or 0.0)
     walking_motion_absent = bool(
         valid_cycles > 0
-        and np.isfinite(ankle_iqr) and ankle_iqr < 0.04
-        and np.isfinite(hip_travel) and hip_travel < 0.30
-        and size_change < 0.10
+        and np.isfinite(ankle_iqr) and ankle_iqr < motion_min_ankle_iqr
+        and np.isfinite(hip_travel) and hip_travel < motion_min_hip_travel
+        and size_change < motion_min_size_change
     )
     motion_failed: list[str] = []
     if walking_motion_absent:
         motion_failed.append(
             "the hips and ankles did not move like walking, despite gait "
             "cycles being reported")
-    if valid_cycles >= 4 and np.isfinite(longest_detected) \
-            and longest_detected < 0.80:
+    if valid_cycles >= min_cycles_motion and np.isfinite(longest_detected) \
+            and longest_detected < min_longest_detected:
         motion_failed.append(
             f"the longest continuous pose track was {longest_detected:.1f}s")
     stride_time = getattr(
         getattr(analysis, "metrics", None), "stride_time_mean_s", None)
     event_agreement = getattr(analysis, "event_agreement_ms", None)
-    if valid_cycles >= 4 and stride_time and event_agreement \
-            and event_agreement > 400 * float(stride_time):
+    if valid_cycles >= min_cycles_motion and stride_time and event_agreement \
+            and event_agreement > max_event_disagreement * 1000 * float(stride_time):
         motion_failed.append(
             "two independent step-timing methods disagreed by "
             f"{event_agreement:.0f}ms")

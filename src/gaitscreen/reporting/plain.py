@@ -476,7 +476,11 @@ def _confidence_caveat(result) -> str:
 
     quality = getattr(result, "quality", None)
     if quality is not None and getattr(quality, "low_confidence", False):
-        reasons.append("the recording scored below the quality threshold")
+        if getattr(quality, "low_confidence_reason", None) == "visibility_retry":
+            reasons.append(
+                "the walk was recovered at a lower landmark-visibility threshold")
+        else:
+            reasons.append("the recording scored below the quality threshold")
 
     diagnostics = getattr(result, "diagnostics", None)
     blockers = getattr(diagnostics, "blockers", []) if diagnostics else []

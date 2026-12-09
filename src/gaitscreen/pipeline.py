@@ -273,6 +273,22 @@ def analyse_extraction(
                 analysis = retry_analysis
                 quality = retry_quality
                 recording = retry_recording
+                quality.low_confidence = True
+                quality.low_confidence_reason = "visibility_retry"
+                quality.components["visibility_retry"] = 0.0
+                quality.notes.append(
+                    "this walk was recovered at a lower landmark-visibility "
+                    "threshold, so it is low-confidence and excluded from "
+                    "personal baseline calculations until retried walks have "
+                    "been compared with normal-threshold walks")
+                retry_reason = (
+                    "recovered at a lower landmark-visibility threshold; "
+                    "treat as trend-only until retried walks have been "
+                    "compared with normal-threshold walks")
+                for metric in (*CORE_METRICS, "step_time_asymmetry_pct"):
+                    if analysis.metrics.value(metric) is not None:
+                        analysis.metrics.low_confidence_metrics.setdefault(
+                            metric, retry_reason)
                 retry_notes.append(
                     "no usable stride survived the normal landmark-visibility "
                     "threshold, so the stored landmarks were retried at "

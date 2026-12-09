@@ -300,6 +300,7 @@ class QualityReport:
     notes: list[str] = field(default_factory=list)
     assistive_device: Optional[str] = None
     assistive_device_source: Optional[str] = None  # "metadata" | "heuristic"
+    low_confidence_reason: Optional[str] = None
 
 
 # --------------------------------------------------------------------------
