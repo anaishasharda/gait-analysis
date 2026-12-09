@@ -20,13 +20,17 @@ than discard walks it has not delivered.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
+
+log = logging.getLogger("gaitedge")
 
 STATES = ("recording", "pending", "processing", "upload", "done", "failed")
 #: States holding work that has not reached the server.
@@ -141,26 +145,103 @@ class Spool:
         return total / 1e9
 
     def prune(self, *, max_gb: float, keep_days: float) -> list[str]:
-        """Delete finished jobs: those past ``keep_days``, then oldest first
-        until under ``max_gb``. Never touches undelivered work."""
+        """Strip media from finished jobs, keeping their measurements.
+
+        A finished job past ``keep_days`` loses its video files (clip,
+        overlay, face thumbnails) but keeps ``result.json`` and ``job.json``,
+        so the measurement survives for baselines even when no server ever
+        collected it. Age is judged by the ``created_at`` recorded in
+        ``job.json``, not the folder's modified time, so stripping media
+        or viewing faces does not reset a job's age. The same rule applies
+        under disk pressure: media is stripped oldest-first, and a folder
+        is only deleted whole when it is past ``keep_days`` and holds no
+        result to preserve. Jobs already stripped are skipped, so a second
+        prune costs almost nothing. Never touches undelivered work.
+        """
         removed = []
-        cutoff = time.time() - keep_days * 86400
+        keep_s = keep_days * 86400
         finished = sorted(self.jobs("done") + self.jobs("failed"),
-                          key=lambda j: j.dir.stat().st_mtime)
-        for job in list(finished):
-            if job.dir.stat().st_mtime < cutoff:
+                          key=_age_s, reverse=True)
+        for job in finished:
+            if job.data.get("media_pruned"):
+                continue
+            if _age_s(job) > keep_s:
+                if (job.dir / "result.json").exists():
+                    self._strip_media(job)
+                else:
+                    shutil.rmtree(job.dir, ignore_errors=True)
+                    removed.append(job.id)
+        used_gb = self.disk_used_gb()
+        if used_gb <= max_gb:
+            return removed
+        for job in sorted(self.jobs("done") + self.jobs("failed"),
+                          key=_age_s, reverse=True):
+            if used_gb <= max_gb:
+                break
+            if job.data.get("media_pruned"):
+                continue
+            if (job.dir / "result.json").exists():
+                used_gb -= self._strip_media(job) / 1e9
+            else:
+                used_gb -= _dir_size(job.dir) / 1e9
                 shutil.rmtree(job.dir, ignore_errors=True)
                 removed.append(job.id)
-                finished.remove(job)
-        while finished and self.disk_used_gb() > max_gb:
-            job = finished.pop(0)
-            shutil.rmtree(job.dir, ignore_errors=True)
-            removed.append(job.id)
         return removed
+
+    def _strip_media(self, job: Job) -> int:
+        """Remove a finished job's video files, keeping result and manifest.
+
+        Returns the number of bytes freed.
+        """
+        if not job.dir.is_dir():
+            return 0
+        freed = 0
+        if job.clip.exists():
+            freed += job.clip.stat().st_size
+            job.clip.unlink()
+        for path in list(job.dir.iterdir()):
+            if path.is_file() and path.suffix.lower() in (
+                    ".mkv", ".mp4", ".avi", ".mov", ".webm"):
+                freed += path.stat().st_size
+                path.unlink()
+        faces = job.dir / "faces"
+        if faces.is_dir():
+            freed += _dir_size(faces)
+            shutil.rmtree(faces, ignore_errors=True)
+        if freed > 0:
+            job.data["media_pruned"] = True
+            try:
+                job.note("media pruned, result kept")
+                job.save()
+            except OSError:
+                log.warning("could not save %s after stripping media", job.id)
+        return freed
 
     def full(self, max_gb: float) -> bool:
         """True when undelivered work alone fills the allowance."""
         return self.disk_used_gb(UNDELIVERED) >= max_gb
+
+
+def _age_s(job: Job) -> float:
+    """Seconds since the job was created, from ``created_at`` in job.json.
+
+    Falls back to the folder's modified time for old jobs that were
+    recorded before ``created_at`` was stored.
+    """
+    created = job.data.get("created_at")
+    try:
+        return time.time() - datetime.fromisoformat(created).timestamp()
+    except (TypeError, ValueError):
+        return time.time() - job.dir.stat().st_mtime
+
+
+def _dir_size(path: Path) -> int:
+    """Total bytes of all files under ``path``."""
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            total += p.stat().st_size
+    return total
 
 
 def _readable_duration(clip: Path) -> Optional[float]:

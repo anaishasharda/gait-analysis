@@ -112,6 +112,150 @@ def test_undelivered_work_is_never_pruned(tmp_path):
     assert spool.full(max_gb=0.000001)
 
 
+def _created_days_ago(job, days):
+    """Rewrite a job's created_at to ``days`` ago (same format as new_job)."""
+    import datetime
+
+    dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    job.data["created_at"] = dt.strftime("%Y-%m-%dT%H:%M:%S%z")
+    job.save()
+
+
+def test_prune_keeps_result_json_for_old_finished_jobs(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    job = spool.new_job("dev")
+    (job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (job.dir / "overlay.mp4").write_bytes(b"y" * 500_000)
+    (job.dir / "result.json").write_text('{"metrics": {"gait_speed_mps": 1.1}}')
+    faces = job.dir / "faces"
+    faces.mkdir()
+    (faces / "face_0.jpg").write_bytes(b"z" * 4_000)
+    spool.move(job, "done")
+    _created_days_ago(job, 30)
+
+    removed = spool.prune(max_gb=20.0, keep_days=14)
+
+    assert removed == []
+    assert not (job.dir / "clip.mkv").exists()
+    assert not (job.dir / "overlay.mp4").exists()
+    assert not (job.dir / "faces").exists()
+    assert (job.dir / "result.json").read_text().startswith('{"metrics"')
+    assert (job.dir / "job.json").exists()
+    assert spool.counts()["done"] == 1
+    assert job.id in {j.id for j in spool.jobs("done")}
+    kept = [j for j in spool.jobs("done") if j.id == job.id][0]
+    assert kept.data["media_pruned"] is True
+
+
+def test_prune_never_touches_old_undelivered_work(tmp_path):
+    import os
+
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    waiting = spool.new_job("dev")
+    (waiting.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    spool.move(waiting, "upload")
+    old = time.time() - 30 * 86400
+    os.utime(waiting.dir, (old, old))
+
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert spool.counts()["upload"] == 1
+    assert (waiting.dir / "clip.mkv").exists()
+
+
+def test_prune_under_disk_pressure_strips_media_not_results(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    finished = spool.new_job("dev")
+    (finished.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (finished.dir / "result.json").write_text('{"metrics": {"gait_speed_mps": 1.1}}')
+    spool.move(finished, "done")
+
+    spool.prune(max_gb=0.000001, keep_days=30)
+
+    assert not (finished.dir / "clip.mkv").exists()
+    assert (finished.dir / "result.json").exists()
+    assert spool.counts()["done"] == 1
+
+
+def test_prune_deletes_old_job_with_no_result_whole(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    job = spool.new_job("dev")
+    (job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    spool.move(job, "done")
+    _created_days_ago(job, 30)
+
+    removed = spool.prune(max_gb=20.0, keep_days=14)
+
+    assert removed == [job.id]
+    assert not job.dir.exists()
+    assert spool.counts()["done"] == 0
+
+
+def test_prune_age_comes_from_created_at_not_folder_mtime(tmp_path):
+    import os
+
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    # Old by created_at, but the folder itself was just touched (as a strip
+    # or a faces/ view would do): prune must still treat it as old.
+    old_job = spool.new_job("dev")
+    (old_job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (old_job.dir / "result.json").write_text('{"metrics": {}}')
+    spool.move(old_job, "done")
+    _created_days_ago(old_job, 30)
+    now = time.time()
+    os.utime(old_job.dir, (now, now))
+
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert not (old_job.dir / "clip.mkv").exists()
+    assert (old_job.dir / "result.json").exists()
+
+    # Fresh by created_at, but the folder mtime is old: prune must leave it.
+    fresh_job = spool.new_job("dev")
+    (fresh_job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (fresh_job.dir / "result.json").write_text('{"metrics": {}}')
+    spool.move(fresh_job, "done")
+    old = time.time() - 30 * 86400
+    os.utime(fresh_job.dir, (old, old))
+
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert (fresh_job.dir / "clip.mkv").exists()
+    assert (fresh_job.dir / "result.json").exists()
+
+
+def test_prune_skips_already_stripped_jobs(tmp_path):
+    from gaitedge.spool import Spool
+
+    spool = Spool(tmp_path)
+    job = spool.new_job("dev")
+    (job.dir / "clip.mkv").write_bytes(b"x" * 2_000_000)
+    (job.dir / "result.json").write_text('{"metrics": {}}')
+    spool.move(job, "done")
+    _created_days_ago(job, 30)
+
+    spool.prune(max_gb=20.0, keep_days=14)
+    kept = [j for j in spool.jobs("done") if j.id == job.id][0]
+    assert kept.data["media_pruned"] is True
+
+    # A second prune must not re-process the job: result stays, and the
+    # job is still listed in done.
+    spool.prune(max_gb=20.0, keep_days=14)
+
+    assert (job.dir / "result.json").exists()
+    assert spool.counts()["done"] == 1
+
+
 # --------------------------------------------------------------------------
 # trigger
 # --------------------------------------------------------------------------
