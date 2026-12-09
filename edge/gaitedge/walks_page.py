@@ -19,6 +19,7 @@ import json
 import re
 import shutil
 import time
+from statistics import median
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -70,14 +71,27 @@ class _WalksPage:
             sizes[state] = round(total / 1e6, 1)
         jobs.sort(key=lambda r: r.get("created_at") or r["id"], reverse=True)
 
-        ratio = self._analysis_ratio(jobs)
-        pending_s = sum(r.get("duration_s") or 0 for r in jobs if r["state"] == "pending")
+        model = self._analysis_model(jobs)
+        ratio = model[1] if model else None
+        pending_estimates = [self._estimate(model, r.get("duration_s"))
+                             for r in jobs if r["state"] == "pending"]
+        backlog_s = (sum(pending_estimates)
+                     if model and all(v is not None for v in pending_estimates)
+                     else None)
         current = next((r for r in jobs if r["state"] == "processing"), None)
-        remaining_current = 0.0
-        if current is not None and ratio:
-            expected = (current.get("duration_s") or 0) * ratio
-            current["expected_s"] = round(expected)
-            remaining_current = max(0.0, expected - (current.get("elapsed_s") or 0))
+        if current is not None and model:
+            expected = self._estimate(model, current.get("duration_s"))
+            if expected is not None:
+                current["expected_s"] = round(expected)
+                elapsed = current.get("elapsed_s") or 0
+                # The estimate is a typical total, not a deadline. Once a
+                # walk passes it, the remaining time is unknown; keep a
+                # small allowance in the backlog instead of pretending the
+                # current walk is already finished.
+                remaining = (max(0.0, expected - elapsed) if elapsed <= expected
+                             else max(5.0, expected * 0.25))
+                if backlog_s is not None:
+                    backlog_s += remaining
         mode = None
         try:
             mode = self.agent.processing_mode()
@@ -103,7 +117,7 @@ class _WalksPage:
             },
             "cpu_temp_c": _cpu_temp(),
             "analysis_ratio": round(ratio, 2) if ratio else None,
-            "backlog_s": round(pending_s * ratio + remaining_current) if ratio else None,
+            "backlog_s": round(backlog_s) if backlog_s is not None else None,
             "discarded": list(getattr(self.agent, "discarded", [])),
             "recording_status": (self.agent.recording_status()
                                  if hasattr(self.agent, "recording_status") else None),
@@ -226,13 +240,67 @@ class _WalksPage:
         return compact
 
     @staticmethod
-    def _analysis_ratio(rows: list[dict]) -> Optional[float]:
-        """Seconds of analysis per second of video, from walks done here."""
-        pairs = [(r["analysis_s"], r["duration_s"]) for r in rows
-                 if r.get("analysis_s") and r.get("duration_s")]
+    def _analysis_model(rows: list[dict]) -> Optional[tuple[float, float]]:
+        """Typical analysis time as ``intercept + slope * clip seconds``.
+
+        Rows arrive newest first. Only the latest 20 finished analyses are
+        used, so old hardware, settings, or a long-ago slow walk do not keep
+        distorting the estimate. With enough spread in clip lengths, a line
+        captures the fixed startup cost (model loading, overlay rendering)
+        that a single seconds-per-second ratio misses. Otherwise the median
+        ratio is the safer summary.
+        """
+        pairs = []
+        for r in rows:
+            if r.get("state") not in ("done", "failed", "upload"):
+                continue
+            try:
+                analysis_s = float(r.get("analysis_s") or 0)
+                duration_s = float(r.get("duration_s") or 0)
+            except (TypeError, ValueError):
+                continue
+            if analysis_s > 0 and duration_s > 0:
+                pairs.append((duration_s, analysis_s))
+            if len(pairs) >= 20:
+                break
         if not pairs:
             return None
-        return sum(a for a, _ in pairs) / max(1e-6, sum(d for _, d in pairs))
+        durations = [d for d, _ in pairs]
+        if len(pairs) >= 3 and max(durations) - min(durations) >= 5:
+            mean_d = sum(durations) / len(durations)
+            mean_a = sum(a for _, a in pairs) / len(pairs)
+            denom = sum((d - mean_d) ** 2 for d in durations)
+            if denom > 0:
+                slope = sum((d - mean_d) * (a - mean_a)
+                            for d, a in pairs) / denom
+                if slope > 0:
+                    intercept = mean_a - slope * mean_d
+                    return (max(0.0, min(intercept, 120.0)),
+                            min(slope, 20.0))
+        return 0.0, median(a / d for d, a in pairs)
+
+    @staticmethod
+    def _estimate(model: Optional[tuple[float, float]],
+                  duration_s) -> Optional[float]:
+        if model is None:
+            return None
+        try:
+            duration = float(duration_s or 0)
+        except (TypeError, ValueError):
+            return None
+        if duration <= 0:
+            return None
+        intercept, slope = model
+        return max(1.0, intercept + slope * duration)
+
+    @classmethod
+    def _analysis_estimate(cls, rows: list[dict], duration_s) -> Optional[float]:
+        return cls._estimate(cls._analysis_model(rows), duration_s)
+
+    @classmethod
+    def _analysis_ratio(cls, rows: list[dict]) -> Optional[float]:
+        model = cls._analysis_model(rows)
+        return model[1] if model else None
 
 
 # --------------------------------------------------------------------------
@@ -359,6 +427,7 @@ PAGE = r"""<!doctype html>
   .headline{max-width:28rem}
   .prog{height:4px;background:var(--card2);border-radius:2px;margin-top:.3rem;overflow:hidden;width:9rem}
   .prog>i{display:block;height:100%;background:var(--info)}
+  .bar>i.overdue,.prog>i.overdue{background:repeating-linear-gradient(45deg,var(--warn) 0 6px,#b97a24 6px 12px)}
   .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.6rem}
   .metric{background:var(--card2);border-radius:10px;padding:.65rem .8rem;border-left:4px solid var(--line)}
   .metric.good{border-color:var(--accent)} .metric.attention{border-color:var(--bad)}
@@ -427,13 +496,13 @@ function num(v,d=1,unit=''){return v==null?'<span class="muted">–</span>':(+v)
 function pill(cls,text){return `<span class="pill ${cls}">${esc(text)}</span>`;}
 
 function tile(k,v,s,frac){return `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div>`+
-  (s?`<div class="s">${s}</div>`:'')+(frac!=null?`<div class="bar"><i style="width:${Math.min(100,100*frac).toFixed(1)}%"></i></div>`:'')+`</div>`;}
+  (s?`<div class="s">${s}</div>`:'')+(frac!=null?`<div class="bar"><i class="${frac>1?'overdue':''}" style="width:${Math.min(100,100*frac).toFixed(1)}%"></i></div>`:'')+`</div>`;}
 
 function renderTiles(d){
   const c=d.counts, waiting=c.pending+c.processing;
   const cur=d.jobs.find(j=>j.state==='processing');
   let analysing='idle', sub='';
-  if(cur){analysing=dur(cur.elapsed_s);sub=cur.expected_s?`of ~${dur(cur.expected_s)} expected`:'running';}
+  if(cur){analysing=dur(cur.elapsed_s);sub=!cur.expected_s?'running':cur.elapsed_s>cur.expected_s?`longer than usual (~${dur(cur.expected_s)})`:`usually about ~${dur(cur.expected_s)}`;}
   const tiles=[
     tile('Analysis', esc(d.processing_mode||'–'), d.server?'results sent to the server':'results kept on device'),
     tile('Waiting', waiting, d.backlog_s!=null&&waiting?`about ${dur(d.backlog_s)} of analysis left`:(waiting?'no timing yet':'queue empty')),
@@ -462,8 +531,9 @@ function resultCell(j){
     return `${pill('t-'+(s.tone||'insufficient'),s.tone||'?')} <span class="headline">${esc(s.headline)}</span>`+
       (j.n_blockers?` <span class="bad" title="recording problems that block a reliable read">· ${j.n_blockers} blocking</span>`:'');}
   if(j.state==='processing'){const p=j.expected_s?Math.min(1,j.elapsed_s/j.expected_s):null;
-    return `<span class="muted">analysing for ${dur(j.elapsed_s)}${j.expected_s?' of ~'+dur(j.expected_s):''}</span>`+
-      (p!=null?`<div class="prog"><i style="width:${(100*p).toFixed(0)}%"></i></div>`:'');}
+    const text=!j.expected_s?`analysing for ${dur(j.elapsed_s)}`:j.elapsed_s>j.expected_s?`analysing for ${dur(j.elapsed_s)}, longer than usual (~${dur(j.expected_s)})`:`analysing for ${dur(j.elapsed_s)}, usually about ~${dur(j.expected_s)}`;
+    return `<span class="muted">${text}</span>`+
+      (p!=null?`<div class="prog"><i class="${j.elapsed_s>j.expected_s?'overdue':''}" style="width:${(100*p).toFixed(0)}%"></i></div>`:'');}
   if(j.state==='failed')return `<span class="bad">${esc(j.error||(j.last_event&&j.last_event.event)||'failed')}</span>`;
   if(j.state==='upload'&&j.attempts)return `<span class="warn">upload retry ${j.attempts}</span>`;
   if(j.state==='pending')return `<span class="muted">waiting for analysis${j.recovered?' (recovered after restart)':''}</span>`;

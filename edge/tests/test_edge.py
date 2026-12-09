@@ -635,7 +635,11 @@ def test_walks_page_lists_queue_shows_results_and_guards_replay(settings_factory
     preview = Preview(port=0, get_routes=get, prefix_routes=prefix)
     base = f"http://127.0.0.1:{preview.port}"
     try:
-        assert b"Walks" in urllib.request.urlopen(base + "/walks").read()
+        page = urllib.request.urlopen(base + "/walks").read()
+        assert b"Walks" in page
+        assert b"longer than usual" in page
+        assert b"usually about" in page
+        assert b" of ~" not in page
         listing = json.loads(urllib.request.urlopen(base + "/walks/list").read())
         assert listing["counts"]["done"] == 1 and listing["counts"]["pending"] == 1
         assert listing["analysis_ratio"] == 2.0           # 40 s of work for 20 s of video
@@ -660,6 +664,55 @@ def test_walks_page_lists_queue_shows_results_and_guards_replay(settings_factory
             assert err.value.code == 404
     finally:
         preview.close()
+
+
+def test_analysis_estimate_uses_recent_jobs_and_fixed_overhead():
+    from gaitedge.walks_page import _WalksPage
+
+    # 20 s of fixed work plus 2 s per second of video.
+    rows = [
+        {"state": "done", "duration_s": 30.0, "analysis_s": 80.0},
+        {"state": "failed", "duration_s": 20.0, "analysis_s": 60.0},
+        {"state": "done", "duration_s": 10.0, "analysis_s": 40.0},
+        {"state": "processing", "duration_s": 10.0, "analysis_s": 999.0},
+    ]
+    assert _WalksPage._analysis_estimate(rows, 40.0) == pytest.approx(100.0)
+    assert _WalksPage._analysis_estimate(rows[:1], 15.0) == pytest.approx(40.0)
+    assert _WalksPage._analysis_estimate([], 15.0) is None
+    assert _WalksPage._analysis_estimate(rows, 0) is None
+
+    # The 21st finished job is old history and must not move the estimate.
+    recent = [{"state": "done", "duration_s": 10.0, "analysis_s": 20.0}
+              for _ in range(20)]
+    recent.append({"state": "done", "duration_s": 10.0, "analysis_s": 1000.0})
+    assert _WalksPage._analysis_estimate(recent, 10.0) == pytest.approx(20.0)
+
+
+def test_walks_listing_marks_overdue_analysis_without_zero_backlog(settings_factory):
+    import time as _time
+
+    from gaitedge import walks_page
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory())
+    done = agent.spool.new_job("test-device", duration_s=13.0)
+    done.data.update(analysis_s=27.0)
+    done.save()
+    agent.spool.move(done, "done", "analysed on device")
+
+    current = agent.spool.new_job("test-device", duration_s=13.0)
+    agent.spool.move(current, "processing", "analysis started")
+    started = _time.strftime("%Y-%m-%dT%H:%M:%S%z",
+                             _time.localtime(_time.time() - 43))
+    current.data["history"][-1]["at"] = started
+    current.save()
+
+    listing = json.loads(walks_page._WalksPage(agent).listing()[2])
+    row = next(j for j in listing["jobs"] if j["state"] == "processing")
+    assert row["expected_s"] == 27
+    assert row["elapsed_s"] >= 43
+    # Overdue does not mean finished: keep a small remaining allowance.
+    assert listing["backlog_s"] == 7
 
 
 def test_manual_trigger_never_records_by_itself(settings_factory):
