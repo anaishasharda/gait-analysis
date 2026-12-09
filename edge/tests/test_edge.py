@@ -941,3 +941,166 @@ def test_calibrate_page_saves_motion_region_and_resets_trigger(settings_factory)
     assert status == 200 and json.loads(body)["ok"]
     assert agent.resets == 2
     assert geometry.load_motion_region(settings) is None
+
+
+def test_whole_frame_lighting_jump_does_not_start_a_clip(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    dark = np.full((180, 320, 3), 60, dtype=np.uint8)
+    bright = np.full((180, 320, 3), 190, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(dark, i / 30).kind == "idle"
+
+    events = [trigger.feed(bright, i / 30).kind for i in range(60, 180)]
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+    assert trigger.last_outside_moving_frac is not None
+
+    # After the relearn warmup, a person inside the region still starts.
+    events = []
+    for i in range(180, 240):
+        frame = bright.copy()
+        x = 180 + (i - 180) % 100
+        frame[20:170, x:x + 40] = 40
+        events.append(trigger.feed(frame, i / 30).kind)
+    assert "start" in events
+
+
+def test_motion_region_sensor_mode_mismatch_is_not_used(settings_factory):
+    from gaitedge import geometry
+    from gaitedge.agent import Agent
+
+    settings = settings_factory(camera__backend="picamera2",
+                                camera__sensor_mode="full",
+                                camera__width=1280, camera__height=720)
+    region = geometry.MotionRegion.from_points(
+        [(0.2, 0.05), (0.95, 0.05), (0.95, 0.95), (0.2, 0.95)],
+        camera_backend="picamera2", sensor_mode="auto",
+        width=1280, height=720)
+    region.save(geometry.motion_region_path(settings))
+
+    loaded = geometry.load_motion_region(settings)
+    assert loaded.sensor_mode == "auto"
+    warning = loaded.view_warning(settings)
+    assert warning is not None and "sensor_mode auto" in warning
+    assert "not used" in geometry.describe(settings)["motion_region"]
+
+    trigger = Agent(settings)._make_trigger()
+    assert trigger.region_points == ()
+
+
+def test_motion_region_rotate_uses_effective_picture_size(settings_factory):
+    from gaitedge import geometry
+
+    # Camera delivers 1280x720, rotate 90 makes the recorded picture 720x1280.
+    # The region was clicked on that rotated picture, so it must not warn.
+    settings = settings_factory(camera__backend="picamera2",
+                                camera__sensor_mode="auto",
+                                camera__rotate=90,
+                                camera__width=1280, camera__height=720)
+    region = geometry.MotionRegion.from_points(
+        [(0.2, 0.05), (0.95, 0.05), (0.95, 0.95), (0.2, 0.95)],
+        camera_backend="picamera2", sensor_mode="auto", rotate=90,
+        width=720, height=1280)
+    assert region.view_warning(settings) is None
+
+    # Same effective shape but upside down: the polygon is in the wrong place.
+    flipped = settings_factory(camera__backend="picamera2",
+                               camera__sensor_mode="auto",
+                               camera__rotate=270,
+                               camera__width=1280, camera__height=720)
+    warning = region.view_warning(flipped)
+    assert warning is not None and "rotate 90" in warning
+
+
+def test_close_person_heavy_everywhere_without_brightness_jump_still_starts(
+        settings_factory, caplog):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    # Checkerboard background and inverted checkerboard "person" have the
+    # same mean brightness, so heavy change everywhere has no lighting jump.
+    yy, xx = np.mgrid[0:180, 0:320]
+    background = np.where((xx // 10 + yy // 10) % 2, 140, 40).astype(np.uint8)
+    background = np.repeat(background[:, :, None], 3, axis=2)
+    close_person = 180 - background
+    for i in range(60):
+        assert trigger.feed(background, i / 30).kind == "idle"
+
+    with caplog.at_level("WARNING", logger="gaitedge"):
+        events = [trigger.feed(close_person, i / 30).kind
+                  for i in range(60, 90)]
+    assert "start" in events
+    assert trigger.lighting_resets == 0
+    assert trigger.possible_camera_bumps >= 1
+    assert "possible camera bump" in caplog.text
+
+
+def test_lighting_jump_without_region_resets_instead_of_starting(
+        settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    trigger = MotionTrigger(settings, fps=30)
+    dark = np.full((180, 320, 3), 60, dtype=np.uint8)
+    bright = np.full((180, 320, 3), 190, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(dark, i / 30).kind == "idle"
+    events = [trigger.feed(bright, i / 30).kind for i in range(60, 120)]
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+
+
+@pytest.mark.parametrize("fps,ramp_frames", [(30, 8), (60, 20), (60, 90), (60, 150)])
+def test_gradual_lighting_ramp_does_not_start_a_clip(
+        settings_factory, fps, ramp_frames):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=fps, region_points=region)
+    for i in range(fps * 2):
+        frame = np.full((180, 320, 3), 60, dtype=np.uint8)
+        assert trigger.feed(frame, i / fps).kind == "idle"
+
+    events = []
+    start = fps * 2
+    for j in range(ramp_frames):
+        level = round(60 + (190 - 60) * (j + 1) / ramp_frames)
+        frame = np.full((180, 320, 3), level, dtype=np.uint8)
+        events.append(trigger.feed(frame, (start + j) / fps).kind)
+    for j in range(fps * 2):
+        frame = np.full((180, 320, 3), 190, dtype=np.uint8)
+        events.append(trigger.feed(frame, (start + ramp_frames + j) / fps).kind)
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
+
+
+def test_dark_close_person_uneven_brightness_shift_still_starts(
+        settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    background = np.full((180, 320, 3), 140, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(background, i / 30).kind == "idle"
+
+    # Dark clothing fills the region and part of the outside: heavy change
+    # both sides and a large mean shift, but the sides shift unevenly.
+    frame = background.copy()
+    frame[:, 96:] = 40
+    events = [trigger.feed(frame, i / 30).kind for i in range(60, 90)]
+    assert "start" in events
+    assert trigger.lighting_resets == 0

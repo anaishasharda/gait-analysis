@@ -59,6 +59,7 @@ class Agent:
         self._preview = None
         self._clip_started: Optional[float] = None
         self._motion: Optional[float] = None
+        self._motion_outside: Optional[float] = None
         self._last_result: Optional[str] = None
         #: Clips deleted because no gait could be measured, newest last, for
         #: the walks page (the clips themselves are gone).
@@ -188,6 +189,7 @@ class Agent:
             "recording_s": round(recording_s, 1) if recording_s is not None else None,
             "job": self._status.get("job") if recording_s is not None else None,
             "motion": self._motion,
+            "motion_outside_region": self._motion_outside,
             "last": self.last_recording,
             "clips_since_start": self.clips, "too_short_since_start": self.too_short,
             "settings": {k: s[f"trigger.{k}"] for k in ("stop_after_s", "min_clip_s",
@@ -275,6 +277,8 @@ class Agent:
                     self._reset_trigger = False
                 event = trigger.feed(image, t)
                 self._motion = getattr(trigger, "last_moving_frac", None)
+                self._motion_outside = getattr(
+                    trigger, "last_outside_moving_frac", None)
                 if self._preview is not None:
                     region_points = getattr(trigger, "region_points", ())
                     self._preview.offer(
@@ -320,8 +324,13 @@ class Agent:
         try:
             region = geometry.load_motion_region(self.settings)
             if region is not None:
-                region_points = region.points
-                log.info("motion region: %s", region.describe())
+                warning = region.view_warning(self.settings)
+                if warning:
+                    log.warning("%s; whole picture counts until it is "
+                                "marked again", warning)
+                else:
+                    region_points = region.points
+                    log.info("motion region: %s", region.describe())
         except Exception as exc:  # noqa: BLE001
             log.warning("motion region not used: %s", exc)
         return make_trigger(

@@ -68,6 +68,10 @@ class _Page:
         try:
             r = geometry.load_motion_region(self.settings)
             motion_region = r.to_dict() if r else None
+            if r is not None:
+                warning = r.view_warning(self.settings)
+                if warning:
+                    motion_region = {**motion_region, "warning": warning}
         except Exception as exc:  # noqa: BLE001
             motion_region = {"error": str(exc)}
         session = self.agent.lens_session
@@ -154,7 +158,14 @@ class _Page:
     # -- motion region ---------------------------------------------------------
     def save_motion_region(self, body: dict):
         try:
-            region = geometry.MotionRegion.from_points(body.get("points") or [])
+            size = self.agent.frame_size
+            region = geometry.MotionRegion.from_points(
+                body.get("points") or [],
+                camera_backend=str(self.settings["camera.backend"]),
+                sensor_mode=str(self.settings["camera.sensor_mode"]),
+                rotate=int(self.settings["camera.rotate"]),
+                width=size[0] if size else int(self.settings["camera.width"]),
+                height=size[1] if size else int(self.settings["camera.height"]))
         except (ValueError, TypeError) as exc:
             return _json(400, {"ok": False, "message": str(exc)})
         region.save(geometry.motion_region_path(self.settings))
@@ -302,6 +313,10 @@ through the tape marks and parallel to the hallway. If it does not, the marks or
 <p>Click around the part of the picture where a resident walks, in order, then save.
 Include the resident's whole body, from head to feet. Leave out doors, windows, curtains
 and TVs where you can: motion outside this outline will not start a recording.
+If a light switches on and both inside and outside change heavily at once, that is
+treated as a lighting change, not a walk, and the background relearns.
+The start threshold is a share of this outline, so a smaller outline makes the same
+person a larger share and the trigger more sensitive.
 This is separate from the floor marks, which cover only the feet. With no region saved,
 the whole picture counts. Saving or removing a region makes the background relearn,
 so wait about 20 seconds before testing it.</p>
@@ -397,7 +412,8 @@ async function refresh(){
   const s=await (await fetch('/calibrate/state',{cache:'no-store'})).json();
   $('lensBadge').textContent=s.lens?(s.lens.error?'unreadable':'saved'):'none';
   $('floorBadge').textContent=s.floor?(s.floor.error?'unreadable':'saved'):(s.coverage_m?'using coverage length':'none');
-  $('regionBadge').textContent=s.motion_region?(s.motion_region.error?'unreadable':'saved'):'whole picture';
+  $('regionBadge').textContent=s.motion_region?(s.motion_region.error?'unreadable':s.motion_region.warning?'camera view changed':'saved'):'whole picture';
+  if(s.motion_region&&s.motion_region.warning)say($('regionMsg'),s.motion_region.warning+'. The whole picture counts until you mark it again.','bad');
   savedRegion=s.motion_region&&s.motion_region.points?s.motion_region.points:null;
   drawRegion();
   const ses=s.lens_session;

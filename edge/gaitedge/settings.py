@@ -56,7 +56,20 @@ DEFAULTS: dict[str, Any] = {
         "analysis_width": 160,   # motion is judged on a thumbnail this wide
         "min_moving_frac": 0.02, # share of the motion region (or whole
                                  # thumbnail when no region is marked) that
-                                 # must change
+                                 # must change. A smaller region makes the
+                                 # same person a larger share, so marking a
+                                 # tight region makes the trigger more
+                                 # sensitive, not less.
+        "lighting_change_frac": 0.35, # if this much of both the region and
+                                      # the area outside it changes at once,
+                                      # it may be lighting; confirmed below
+        "lighting_brightness_jump": 10.0, # mean thumbnail brightness change
+                                          # over about 0.75 s, 0-255, that
+                                          # confirms lighting (auto-exposure
+                                          # ramps, so frame-to-frame is too
+                                          # small). Heavy change without it
+                                          # is treated as motion (close
+                                          # person or possible camera bump)
         "start_frames": 6,       # consecutive moving frames to start
         # Stillness before a clip is closed. Long enough to hold a recording
         # open through a turn at the end of the walkway, when the walker is

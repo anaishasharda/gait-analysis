@@ -50,15 +50,29 @@ class MotionRegion:
     """Polygon where motion counts, in normalized picture coordinates.
 
     Points are ``(x, y)`` fractions of picture width and height, so the same
-    region survives a resolution change. It is deliberately separate from
-    the floor marks: the floor rectangle covers feet, while this polygon
-    must cover the resident's whole body and exclude doors, windows and TVs.
+    region survives a resolution change. It does not survive a crop change:
+    ``sensor_mode: auto`` can show a centre crop while ``full`` shows the
+    whole lens, so the camera backend, sensor mode and picture shape are
+    stored with the points and checked before the region is used. It is
+    deliberately separate from the floor marks: the floor rectangle covers
+    feet, while this polygon must cover the resident's whole body and
+    exclude doors, windows and TVs.
     """
 
     points: tuple[tuple[float, float], ...]
+    camera_backend: Optional[str] = None
+    sensor_mode: Optional[str] = None
+    rotate: Optional[int] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
 
     @classmethod
-    def from_points(cls, points: Sequence[Sequence[float]]) -> "MotionRegion":
+    def from_points(cls, points: Sequence[Sequence[float]], *,
+                    camera_backend: Optional[str] = None,
+                    sensor_mode: Optional[str] = None,
+                    rotate: Optional[int] = None,
+                    width: Optional[int] = None,
+                    height: Optional[int] = None) -> "MotionRegion":
         try:
             parsed = tuple((float(x), float(y)) for x, y in points)
         except (TypeError, ValueError) as exc:
@@ -69,7 +83,9 @@ class MotionRegion:
             raise ValueError("motion region has too many points; use 32 or fewer")
         if any(not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0) for x, y in parsed):
             raise ValueError("motion region points must lie inside the picture")
-        region = cls(parsed)
+        region = cls(parsed, camera_backend=camera_backend,
+                     sensor_mode=sensor_mode, rotate=rotate,
+                     width=width, height=height)
         if region._self_intersects():
             raise ValueError("motion region outline crosses itself; click around "
                              "the hallway in order")
@@ -103,11 +119,45 @@ class MotionRegion:
         return False
 
     def describe(self) -> str:
-        return f"{len(self.points)} points, {self.area_frac:.0%} of the picture"
+        view = f", {self.sensor_mode} view" if self.sensor_mode else ""
+        return (f"{len(self.points)} points, {self.area_frac:.0%} of the "
+                f"picture{view}")
+
+    def view_warning(self, settings: Settings) -> Optional[str]:
+        """Why this region does not fit the current camera view, if it does not."""
+        backend = str(settings["camera.backend"])
+        sensor_mode = str(settings["camera.sensor_mode"])
+        rotate = int(settings["camera.rotate"])
+        width = int(settings["camera.width"])
+        height = int(settings["camera.height"])
+        if rotate in (90, 270):
+            width, height = height, width
+        if self.camera_backend and self.camera_backend != backend:
+            return (f"motion region was marked with camera backend "
+                    f"{self.camera_backend}, but the camera is now {backend}; "
+                    "mark it again at /calibrate")
+        if self.sensor_mode and self.sensor_mode != sensor_mode:
+            return (f"motion region was marked in sensor_mode "
+                    f"{self.sensor_mode}, but the camera is now "
+                    f"{sensor_mode}; the crop shows a different part of the "
+                    "scene, so mark it again at /calibrate")
+        if self.rotate is not None and self.rotate != rotate:
+            return (f"motion region was marked with camera rotate "
+                    f"{self.rotate}, but the camera is now {rotate}; "
+                    "mark it again at /calibrate")
+        if self.width and self.height and abs(
+                width / height - self.width / self.height) > 0.01:
+            return (f"motion region was marked on a {self.width}x{self.height} "
+                    f"picture and the camera is now {width}x{height}, a "
+                    "different shape; mark it again at /calibrate")
+        return None
 
     def to_dict(self) -> dict:
         return {"points": [list(point) for point in self.points],
-                "area_frac": self.area_frac}
+                "area_frac": self.area_frac,
+                "camera_backend": self.camera_backend,
+                "sensor_mode": self.sensor_mode, "rotate": self.rotate,
+                "width": self.width, "height": self.height}
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +170,11 @@ class MotionRegion:
         if not path.exists():
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
-        return cls.from_points(data.get("points") or [])
+        return cls.from_points(
+            data.get("points") or [],
+            camera_backend=data.get("camera_backend"),
+            sensor_mode=data.get("sensor_mode"), rotate=data.get("rotate"),
+            width=data.get("width"), height=data.get("height"))
 
 
 def load_motion_region(settings: Settings) -> Optional[MotionRegion]:
@@ -206,7 +260,10 @@ def describe(settings: Settings) -> dict:
         out["floor"] = f"unreadable: {exc}"
     try:
         region = load_motion_region(settings)
-        out["motion_region"] = region.describe() if region else "none (whole picture)"
+        warning = region.view_warning(settings) if region else None
+        out["motion_region"] = (
+            f"not used: {warning}" if warning else
+            region.describe() if region else "none (whole picture)")
     except Exception as exc:  # noqa: BLE001
         out["motion_region"] = f"unreadable: {exc}"
     out["coverage_m"] = settings["processing.coverage_m"]

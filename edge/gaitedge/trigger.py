@@ -14,11 +14,14 @@ first steps are not lost to the few frames it takes to be sure.
 """
 from __future__ import annotations
 
+import logging
 from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
+
+log = logging.getLogger("gaitedge")
 
 
 @dataclass
@@ -38,6 +41,10 @@ class MotionTrigger:
         self.region_points = tuple(region_points or ())
         self.analysis_width = int(cfg["analysis_width"])
         self.min_moving = float(cfg["min_moving_frac"])
+        self.lighting_change = float(cfg.get("lighting_change_frac", 0.35))
+        self.lighting_brightness_jump = float(
+            cfg.get("lighting_brightness_jump", 10.0))
+        self.fps = float(fps)
         self.start_frames = int(cfg["start_frames"])
         self.stop_after = float(cfg["stop_after_s"])
         self.max_clip = float(cfg["max_clip_s"])
@@ -45,9 +52,7 @@ class MotionTrigger:
         self._pre_roll: deque = deque(maxlen=max(1, int(round(cfg["pre_roll_s"] * fps))))
         # Background model with a long memory: a person walking through moves
         # too fast to be absorbed into it, but slow lighting changes are.
-        self._bg = cv2.createBackgroundSubtractorMOG2(history=int(fps * 20),
-                                                      varThreshold=32,
-                                                      detectShadows=False)
+        self._bg = self._new_background()
         self._kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         self._region_mask = None
         self._region_shape = None
@@ -57,12 +62,43 @@ class MotionTrigger:
         self._last_motion: Optional[float] = None
         self._first_t: Optional[float] = None
         self.last_moving_frac = 0.0
+        self.last_outside_moving_frac: Optional[float] = None
+        self.last_brightness: Optional[float] = None
+        self.last_brightness_jump = 0.0
+        # Auto-exposure ramps over several frames, so compare brightness
+        # with about 0.75 s ago, not the previous frame. Each entry is
+        # (whole picture, inside region, outside region) mean brightness.
+        self._brightness_hist = deque(
+            maxlen=max(2, int(round(self.fps * 0.75))))
+        self.lighting_resets = 0
+        self.possible_camera_bumps = 0
+        self._last_bump_log_t: Optional[float] = None
 
     @property
     def recording(self) -> bool:
         return self._recording
 
+    def _new_background(self):
+        import cv2
+
+        return cv2.createBackgroundSubtractorMOG2(
+            history=int(self.fps * 20), varThreshold=32, detectShadows=False)
+
     def moving_fraction(self, image: np.ndarray) -> float:
+        return self.moving_fractions(image)[0]
+
+    def moving_fractions(self, image: np.ndarray) -> tuple[float, Optional[float]]:
+        inside, outside, _small, _brightness, _in_b, _out_b = \
+            self._moving_fractions(image)
+        return inside, outside
+
+    def _moving_fractions(self, image: np.ndarray):
+        """``(inside region, outside region)`` foreground shares.
+
+        Outside is ``None`` when no region is marked. Measuring both is what
+        separates a resident in the hallway from a light switching on: the
+        resident changes the region, the light changes both sides at once.
+        """
         import cv2
 
         height = int(round(image.shape[0] * self.analysis_width / image.shape[1]))
@@ -72,8 +108,16 @@ class MotionTrigger:
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel)
         if self.region_points:
             region = self._mask_for(mask.shape)
-            return float(np.count_nonzero(mask[region])) / float(np.count_nonzero(region))
-        return float(np.count_nonzero(mask)) / mask.size
+            inside = (float(np.count_nonzero(mask[region]))
+                      / float(np.count_nonzero(region)))
+            outside = (float(np.count_nonzero(mask[~region]))
+                       / float(np.count_nonzero(~region)))
+            return (inside, outside, small, float(np.mean(small)),
+                    float(np.mean(small[region])),
+                    float(np.mean(small[~region])))
+        brightness = float(np.mean(small))
+        return (float(np.count_nonzero(mask)) / mask.size, None, small,
+                brightness, brightness, None)
 
     def _mask_for(self, shape):
         if self._region_shape != shape:
@@ -92,8 +136,74 @@ class MotionTrigger:
     def feed(self, image: np.ndarray, t: float) -> TriggerEvent:
         if self._first_t is None:
             self._first_t = t
-        frac = self.moving_fraction(image)
+        (frac, outside, small, brightness, inside_brightness,
+         outside_brightness) = self._moving_fractions(image)
         self.last_moving_frac = frac
+        self.last_outside_moving_frac = outside
+        if self._brightness_hist:
+            ref, ref_inside, ref_outside = self._brightness_hist[0]
+        else:
+            ref, ref_inside, ref_outside = (
+                brightness, inside_brightness, outside_brightness)
+        brightness_shift = brightness - ref
+        brightness_jump = abs(brightness_shift)
+        self.last_brightness_jump = brightness_jump
+        self.last_brightness = brightness
+        self._brightness_hist.append(
+            (brightness, inside_brightness, outside_brightness))
+        heavy_everywhere = (
+            frac >= self.lighting_change
+            and (outside is None or outside >= self.lighting_change))
+        # A light shifts brightness on both sides of the region in the same
+        # direction by a similar amount. A dark-clothed person close to the
+        # camera mainly shifts the parts they cover, so the two sides
+        # usually disagree. Whole-picture mode has no sides to compare.
+        same_direction = True
+        if outside is not None and ref_outside is not None:
+            inside_shift = inside_brightness - ref_inside
+            outside_shift = outside_brightness - ref_outside
+            smaller = min(abs(inside_shift), abs(outside_shift))
+            larger = max(abs(inside_shift), abs(outside_shift))
+            same_direction = (
+                inside_shift * outside_shift > 0
+                and smaller >= 0.5 * self.lighting_brightness_jump
+                and larger > 0 and smaller >= 0.5 * larger)
+        if (heavy_everywhere and same_direction
+                and brightness_jump >= self.lighting_brightness_jump):
+            # Heavy change everywhere plus a whole-picture brightness jump
+            # is a light switching or exposure jump. Heavy change alone is
+            # not enough: a resident close to the camera can fill both sides
+            # of the region, and missing that walk is the worse error.
+            # Do not start, do not extend a clip, and relearn the background
+            # from the new lighting. Warmup runs again from this frame.
+            self._bg = self._new_background()
+            self._bg.apply(small)  # seed it with the new lighting at once
+            self._brightness_hist.clear()
+            self._brightness_hist.append(
+                (brightness, inside_brightness, outside_brightness))
+            self._first_t = t
+            self._streak = 0
+            self._pre_roll.clear()
+            self.lighting_resets += 1
+            if self._recording:
+                return TriggerEvent("frame", [(image, t)])
+            return TriggerEvent("idle", [])
+        if heavy_everywhere:
+            # No brightness jump: probably a person close up, or the camera
+            # was bumped. Treat it as motion below, but leave a trace. A
+            # bump can also move the floor marks and motion region.
+            self.possible_camera_bumps += 1
+            if (self._last_bump_log_t is None
+                    or t - self._last_bump_log_t >= 10.0):
+                log.warning(
+                    "heavy motion everywhere without a brightness jump "
+                    "(inside %.0f%%, outside %s, brightness jump %.1f): "
+                    "close person or possible camera bump; floor marks and "
+                    "motion region may be off if the camera moved",
+                    100 * frac,
+                    "n/a" if outside is None else f"{100 * outside:.0f}%",
+                    brightness_jump)
+                self._last_bump_log_t = t
         moving = frac >= self.min_moving and (t - self._first_t) >= self.warmup
 
         if not self._recording:

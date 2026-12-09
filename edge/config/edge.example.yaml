@@ -21,6 +21,12 @@ trigger:
   max_clip_s: 90.0
   # Mark the hallway polygon at /calibrate. Motion outside it is ignored.
   # With no region saved, motion anywhere in the picture counts.
+  # The start threshold is a share of the marked region, so a smaller region
+  # makes the same person a larger share and the trigger more sensitive.
+  lighting_change_frac: 0.35  # heavy change both inside and outside the
+                              # region at once may be lighting
+  lighting_brightness_jump: 10.0  # mean brightness jump, 0-255, confirming
+                                  # lighting; without it, treat as motion
 
 record:
   codec: h264                 # set to mjpeg if `gaitedge bench` says h264 is too slow
