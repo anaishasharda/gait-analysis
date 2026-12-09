@@ -67,7 +67,10 @@ class MotionTrigger:
         self.last_brightness_jump = 0.0
         # Auto-exposure ramps over several frames, so compare brightness
         # with about 0.75 s ago, not the previous frame. Each entry is
-        # (whole picture, inside region, outside region) mean brightness.
+        # (whole picture, inside region, outside region, tile means).
+        # Tile means catch a light that mainly brightens the marked region:
+        # almost every part of the picture shifts the same way, even the
+        # parts outside the region that change too little to count as motion.
         self._brightness_hist = deque(
             maxlen=max(2, int(round(self.fps * 0.75))))
         self.lighting_resets = 0
@@ -88,7 +91,7 @@ class MotionTrigger:
         return self.moving_fractions(image)[0]
 
     def moving_fractions(self, image: np.ndarray) -> tuple[float, Optional[float]]:
-        inside, outside, _small, _brightness, _in_b, _out_b = \
+        inside, outside, _small, _brightness, _in_b, _out_b, _tiles = \
             self._moving_fractions(image)
         return inside, outside
 
@@ -114,10 +117,10 @@ class MotionTrigger:
                        / float(np.count_nonzero(~region)))
             return (inside, outside, small, float(np.mean(small)),
                     float(np.mean(small[region])),
-                    float(np.mean(small[~region])))
+                    float(np.mean(small[~region])), _tile_means(small))
         brightness = float(np.mean(small))
         return (float(np.count_nonzero(mask)) / mask.size, None, small,
-                brightness, brightness, None)
+                brightness, brightness, None, _tile_means(small))
 
     def _mask_for(self, shape):
         if self._region_shape != shape:
@@ -137,20 +140,22 @@ class MotionTrigger:
         if self._first_t is None:
             self._first_t = t
         (frac, outside, small, brightness, inside_brightness,
-         outside_brightness) = self._moving_fractions(image)
+         outside_brightness, tile_brightness) = self._moving_fractions(image)
         self.last_moving_frac = frac
         self.last_outside_moving_frac = outside
         if self._brightness_hist:
-            ref, ref_inside, ref_outside = self._brightness_hist[0]
+            ref, ref_inside, ref_outside, ref_tiles = self._brightness_hist[0]
         else:
-            ref, ref_inside, ref_outside = (
-                brightness, inside_brightness, outside_brightness)
+            ref, ref_inside, ref_outside, ref_tiles = (
+                brightness, inside_brightness, outside_brightness,
+                tile_brightness)
         brightness_shift = brightness - ref
         brightness_jump = abs(brightness_shift)
         self.last_brightness_jump = brightness_jump
         self.last_brightness = brightness
         self._brightness_hist.append(
-            (brightness, inside_brightness, outside_brightness))
+            (brightness, inside_brightness, outside_brightness,
+             tile_brightness))
         heavy_everywhere = (
             frac >= self.lighting_change
             and (outside is None or outside >= self.lighting_change))
@@ -168,8 +173,18 @@ class MotionTrigger:
                 inside_shift * outside_shift > 0
                 and smaller >= 0.5 * self.lighting_brightness_jump
                 and larger > 0 and smaller >= 0.5 * larger)
-        if (heavy_everywhere and same_direction
-                and brightness_jump >= self.lighting_brightness_jump):
+        # A light may mainly illuminate the marked hallway while the area
+        # outside it, perhaps a dark wall or plant, changes too little to be
+        # heavy motion. It still shifts almost every tile the same way. A
+        # close person shifts mainly the tiles they cover.
+        tile_shifts = tile_brightness - ref_tiles
+        tile_same_frac = float(np.mean(
+            (tile_shifts * brightness_shift > 0)
+            & (np.abs(tile_shifts) >= 2.0)))
+        local_lighting = (
+            frac >= self.lighting_change and tile_same_frac >= 0.85)
+        if ((heavy_everywhere and same_direction) or local_lighting) \
+                and brightness_jump >= self.lighting_brightness_jump:
             # Heavy change everywhere plus a whole-picture brightness jump
             # is a light switching or exposure jump. Heavy change alone is
             # not enough: a resident close to the camera can fill both sides
@@ -180,7 +195,8 @@ class MotionTrigger:
             self._bg.apply(small)  # seed it with the new lighting at once
             self._brightness_hist.clear()
             self._brightness_hist.append(
-                (brightness, inside_brightness, outside_brightness))
+                (brightness, inside_brightness, outside_brightness,
+                 tile_brightness))
             self._first_t = t
             self._streak = 0
             self._pre_roll.clear()
@@ -281,3 +297,14 @@ def make_trigger(settings, fps: float, region_points=None):
     if mode == "manual":
         return ManualTrigger(settings, fps)
     return MotionTrigger(settings, fps, region_points=region_points)
+
+
+def _tile_means(small: np.ndarray) -> np.ndarray:
+    """Mean brightness in an 8x4 grid, for the lighting signature."""
+    gray = np.mean(small, axis=2)
+    rows = np.array_split(gray, 4, axis=0)
+    return np.array([
+        float(np.mean(tile))
+        for row in rows
+        for tile in np.array_split(row, 8, axis=1)
+    ])

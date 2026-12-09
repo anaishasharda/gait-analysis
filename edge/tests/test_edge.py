@@ -1104,3 +1104,25 @@ def test_dark_close_person_uneven_brightness_shift_still_starts(
     events = [trigger.feed(frame, i / 30).kind for i in range(60, 90)]
     assert "start" in events
     assert trigger.lighting_resets == 0
+
+
+def test_local_lighting_mainly_inside_region_does_not_start(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.0, 0.0), (0.65, 0.0), (0.65, 1.0), (0.0, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    dark = np.full((180, 320, 3), 25, dtype=np.uint8)
+    for i in range(90):
+        assert trigger.feed(dark, i / 30).kind == "idle"
+
+    # The hallway side brightens a lot; the outside wall barely changes, so
+    # outside motion never reaches the heavy-change threshold. Every tile
+    # still shifts in the same direction, which is the lighting signature.
+    bright = dark.copy()
+    bright[:, :208] = 110
+    bright[:, 208:] = 32
+    events = [trigger.feed(bright, i / 30).kind for i in range(90, 180)]
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1
