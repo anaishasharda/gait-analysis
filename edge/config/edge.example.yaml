@@ -19,6 +19,8 @@ trigger:
   stop_after_s: 8.0           # hold the clip open through a turn out of frame
   min_clip_s: 4.0
   max_clip_s: 90.0
+  # Mark the hallway polygon at /calibrate. Motion outside it is ignored.
+  # With no region saved, motion anywhere in the picture counts.
 
 record:
   codec: h264                 # set to mjpeg if `gaitedge bench` says h264 is too slow

@@ -10,6 +10,8 @@ with no restart.
   survives moving it.
 * ``floor.json`` -- four tape marks on the hallway floor. Belongs to where the
   camera is: re-mark after moving or knocking it.
+* ``motion_region.json`` -- the polygon in the picture where motion may start
+  a recording. Also belongs to where the camera is.
 
 Order of preference for walking speed: the floor marks, then
 ``processing.coverage_m`` (one scale, right only on the taped line), then none
@@ -19,13 +21,16 @@ result rather than applied wrongly.
 """
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from .settings import Settings
 
 LENS_FILE = "lens.json"
 FLOOR_FILE = "floor.json"
+MOTION_REGION_FILE = "motion_region.json"
 
 
 def lens_path(settings: Settings) -> Path:
@@ -34,6 +39,92 @@ def lens_path(settings: Settings) -> Path:
 
 def floor_path(settings: Settings) -> Path:
     return settings.root / FLOOR_FILE
+
+
+def motion_region_path(settings: Settings) -> Path:
+    return settings.root / MOTION_REGION_FILE
+
+
+@dataclass(frozen=True)
+class MotionRegion:
+    """Polygon where motion counts, in normalized picture coordinates.
+
+    Points are ``(x, y)`` fractions of picture width and height, so the same
+    region survives a resolution change. It is deliberately separate from
+    the floor marks: the floor rectangle covers feet, while this polygon
+    must cover the resident's whole body and exclude doors, windows and TVs.
+    """
+
+    points: tuple[tuple[float, float], ...]
+
+    @classmethod
+    def from_points(cls, points: Sequence[Sequence[float]]) -> "MotionRegion":
+        try:
+            parsed = tuple((float(x), float(y)) for x, y in points)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("motion region points must be [x, y] pairs") from exc
+        if len(parsed) < 3:
+            raise ValueError("click at least three points around the hallway")
+        if len(parsed) > 32:
+            raise ValueError("motion region has too many points; use 32 or fewer")
+        if any(not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0) for x, y in parsed):
+            raise ValueError("motion region points must lie inside the picture")
+        region = cls(parsed)
+        if region._self_intersects():
+            raise ValueError("motion region outline crosses itself; click around "
+                             "the hallway in order")
+        if not 0.05 <= region.area_frac <= 0.95:
+            raise ValueError(
+                "motion region must cover between 5% and 95% of the picture")
+        return region
+
+    @property
+    def area_frac(self) -> float:
+        total = 0.0
+        for (x1, y1), (x2, y2) in zip(self.points, self.points[1:] + self.points[:1]):
+            total += x1 * y2 - x2 * y1
+        return abs(total) / 2.0
+
+    def _self_intersects(self) -> bool:
+        def orientation(a, b, c):
+            return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+        def crosses(a, b, c, d):
+            return (orientation(a, b, c) * orientation(a, b, d) < 0
+                    and orientation(c, d, a) * orientation(c, d, b) < 0)
+
+        edges = list(zip(self.points, self.points[1:] + self.points[:1]))
+        for i, (a, b) in enumerate(edges):
+            for c, d in edges[i + 2:]:
+                if len({a, b, c, d}) < 4:
+                    continue
+                if crosses(a, b, c, d):
+                    return True
+        return False
+
+    def describe(self) -> str:
+        return f"{len(self.points)} points, {self.area_frac:.0%} of the picture"
+
+    def to_dict(self) -> dict:
+        return {"points": [list(point) for point in self.points],
+                "area_frac": self.area_frac}
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    @classmethod
+    def load(cls, path: Path) -> Optional["MotionRegion"]:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_points(data.get("points") or [])
+
+
+def load_motion_region(settings: Settings) -> Optional[MotionRegion]:
+    return MotionRegion.load(motion_region_path(settings))
 
 
 def load_lens(settings: Settings):
@@ -113,5 +204,10 @@ def describe(settings: Settings) -> dict:
         out["floor"] = floor.describe() if floor else "none"
     except Exception as exc:  # noqa: BLE001
         out["floor"] = f"unreadable: {exc}"
+    try:
+        region = load_motion_region(settings)
+        out["motion_region"] = region.describe() if region else "none (whole picture)"
+    except Exception as exc:  # noqa: BLE001
+        out["motion_region"] = f"unreadable: {exc}"
     out["coverage_m"] = settings["processing.coverage_m"]
     return out

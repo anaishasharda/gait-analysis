@@ -301,6 +301,58 @@ def test_pre_roll_keeps_the_first_steps(settings_factory):
     assert len(event.frames) == 30               # a full second of pre-roll
 
 
+def test_motion_region_ignores_movement_outside_the_hallway(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.0, trigger__pre_roll_s=0.5,
+                                trigger__stop_after_s=1.0)
+    # Right half of the picture is the hallway; the left half is a door/TV.
+    region = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    background = np.full((180, 320, 3), 90, dtype=np.uint8)
+    for i in range(60):
+        assert trigger.feed(background, i / 30).kind == "idle"
+
+    events = []
+    for i in range(60, 120):
+        frame = background.copy()
+        x = (i - 60) % 100
+        frame[20:170, x:x + 40] = 230          # movement only outside region
+        events.append(trigger.feed(frame, i / 30).kind)
+    assert "start" not in events
+    assert trigger.last_moving_frac == pytest.approx(0.0, abs=0.01)
+
+    events = []
+    for i in range(120, 180):
+        frame = background.copy()
+        x = 180 + (i - 120) % 100
+        frame[20:170, x:x + 40] = 230          # movement inside region
+        events.append(trigger.feed(frame, i / 30).kind)
+    assert "start" in events
+
+
+def test_motion_region_validation_and_round_trip(tmp_path, settings_factory):
+    from gaitedge import geometry
+
+    region = geometry.MotionRegion.from_points(
+        [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)])
+    assert region.area_frac == pytest.approx(0.64)
+    settings = settings_factory()
+    region.save(geometry.motion_region_path(settings))
+    loaded = geometry.load_motion_region(settings)
+    assert loaded == region
+    assert geometry.describe(settings)["motion_region"].startswith("4 points")
+
+    with pytest.raises(ValueError, match="at least three"):
+        geometry.MotionRegion.from_points([(0.1, 0.1), (0.9, 0.9)])
+    with pytest.raises(ValueError, match="crosses itself"):
+        geometry.MotionRegion.from_points(
+            [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)])
+    with pytest.raises(ValueError, match="between 5% and 95%"):
+        geometry.MotionRegion.from_points(
+            [(0.45, 0.45), (0.55, 0.45), (0.55, 0.55), (0.45, 0.55)])
+
+
 # --------------------------------------------------------------------------
 # uploads
 # --------------------------------------------------------------------------
@@ -851,3 +903,41 @@ def test_people_pictures_are_made_ahead_once(settings_factory):
     assert page._ensure_thumb(todo[0], 0) is None
     assert (todo[0] / "faces" / "face_0.none").exists()
     assert page._missing_main_pictures() == [todo[1]]
+
+
+def test_calibrate_page_saves_motion_region_and_resets_trigger(settings_factory):
+    from gaitedge import calibrate_page, geometry
+
+    settings = settings_factory()
+
+    class FakeAgent:
+        def __init__(self):
+            self.settings = settings
+            self.frame_size = (1280, 720)
+            self.lens_session = None
+            self.lens_result = None
+            self.resets = 0
+
+        def reset_trigger(self):
+            self.resets += 1
+
+    agent = FakeAgent()
+    get_routes, post_routes = calibrate_page.routes(agent)
+    assert "/calibrate/motion-region" in post_routes
+    status, _, body = post_routes["/calibrate/motion-region"]({
+        "points": [[0.2, 0.05], [0.95, 0.05], [0.95, 0.95], [0.2, 0.95]],
+    })
+    payload = json.loads(body)
+    assert status == 200 and payload["ok"]
+    assert agent.resets == 1
+    assert geometry.load_motion_region(settings).area_frac == pytest.approx(0.675)
+
+    status, _, body = get_routes["/calibrate/state"]()
+    state = json.loads(body)
+    assert status == 200
+    assert state["motion_region"]["points"][0] == [0.2, 0.05]
+
+    status, _, body = post_routes["/calibrate/motion-region/delete"]({})
+    assert status == 200 and json.loads(body)["ok"]
+    assert agent.resets == 2
+    assert geometry.load_motion_region(settings) is None

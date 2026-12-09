@@ -150,6 +150,10 @@ class Agent:
         self.lens_result = None
         log.info("lens calibration started; recording paused")
 
+    def reset_trigger(self) -> None:
+        """Relearn motion from the next frame, after the current clip ends."""
+        self._reset_trigger = True
+
     def end_lens_session(self) -> None:
         if self.lens_session is not None:
             self.lens_session = None
@@ -241,7 +245,7 @@ class Agent:
         source = open_source(s)
         log.info("camera %s: %dx%d @ %g fps", s["camera.backend"], source.width,
                  source.height, source.fps)
-        trigger = make_trigger(s, float(s["camera.fps"]))
+        trigger = self._make_trigger()
         writer: Optional[BackgroundWriter] = None
         job: Optional[Job] = None
         self._paused_for_disk = False
@@ -266,15 +270,20 @@ class Agent:
                             draw=lambda img, scale, c=session.last_corners: _draw_board(
                                 img, c, scale))
                     continue
-                if self._reset_trigger:
-                    trigger = make_trigger(s, float(s["camera.fps"]))
+                if self._reset_trigger and writer is None:
+                    trigger = self._make_trigger()
                     self._reset_trigger = False
                 event = trigger.feed(image, t)
                 self._motion = getattr(trigger, "last_moving_frac", None)
                 if self._preview is not None:
-                    self._preview.offer(image, motion=self._motion, recording_s=(
-                        time.monotonic() - self._clip_started
-                        if self._clip_started is not None else None))
+                    region_points = getattr(trigger, "region_points", ())
+                    self._preview.offer(
+                        image, motion=self._motion, recording_s=(
+                            time.monotonic() - self._clip_started
+                            if self._clip_started is not None else None),
+                        draw=(lambda img, scale, pts=region_points:
+                              _draw_motion_region(img, scale, pts))
+                        if region_points else None)
                 if event.kind == "start":
                     if self.spool.full(float(s["storage.max_disk_gb"])):
                         if not self._paused_for_disk:
@@ -303,6 +312,21 @@ class Agent:
             if writer is not None:
                 self._close_clip(job, writer, "shutdown")
             source.close()
+
+    def _make_trigger(self):
+        from . import geometry
+
+        region_points = None
+        try:
+            region = geometry.load_motion_region(self.settings)
+            if region is not None:
+                region_points = region.points
+                log.info("motion region: %s", region.describe())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("motion region not used: %s", exc)
+        return make_trigger(
+            self.settings, float(self.settings["camera.fps"]),
+            region_points=region_points)
 
     def _open_clip(self, source, reason: str):
         s = self.settings
@@ -540,3 +564,18 @@ def _configure_logging() -> None:
         return
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(threadName)s: %(message)s")
+
+
+def _draw_motion_region(image, scale: float, points) -> None:
+    """Outline the saved motion region on the live preview."""
+    import cv2
+    import numpy as np
+
+    height, width = image.shape[:2]
+    polygon = np.array(
+        [(round(x * (width - 1)), round(y * (height - 1))) for x, y in points],
+        dtype=np.int32)
+    cv2.polylines(image, [polygon], True, (0, 0, 0), 5, cv2.LINE_AA)
+    cv2.polylines(image, [polygon], True, (60, 220, 255), 2, cv2.LINE_AA)
+    cv2.putText(image, "motion region", tuple(polygon[0] + (8, 24)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (60, 220, 255), 2, cv2.LINE_AA)

@@ -33,7 +33,9 @@ def routes(agent: "Agent") -> tuple[dict, dict]:
     post = {"/calibrate/floor": page.save_floor, "/calibrate/floor/delete": page.delete_floor,
             "/calibrate/lens/start": page.lens_start, "/calibrate/lens/finish": page.lens_finish,
             "/calibrate/lens/cancel": page.lens_cancel,
-            "/calibrate/lens/delete": page.delete_lens}
+            "/calibrate/lens/delete": page.delete_lens,
+            "/calibrate/motion-region": page.save_motion_region,
+            "/calibrate/motion-region/delete": page.delete_motion_region}
     return get, post
 
 
@@ -63,10 +65,16 @@ class _Page:
             lens = {"summary": m.describe(), **m.to_dict()} if m else None
         except Exception as exc:  # noqa: BLE001
             lens = {"error": str(exc)}
+        try:
+            r = geometry.load_motion_region(self.settings)
+            motion_region = r.to_dict() if r else None
+        except Exception as exc:  # noqa: BLE001
+            motion_region = {"error": str(exc)}
         session = self.agent.lens_session
         return _json(200, {"width": size[0] if size else None,
                            "height": size[1] if size else None,
                            "floor": floor, "lens": lens,
+                           "motion_region": motion_region,
                            "lens_session": session.status() if session else None,
                            "lens_result": getattr(self.agent, "lens_result", None),
                            "coverage_m": self.settings["processing.coverage_m"]})
@@ -142,6 +150,33 @@ class _Page:
         geometry.floor_path(self.settings).unlink(missing_ok=True)
         log.info("floor marks removed")
         return _json(200, {"ok": True, "message": "Floor marks removed."})
+
+    # -- motion region ---------------------------------------------------------
+    def save_motion_region(self, body: dict):
+        try:
+            region = geometry.MotionRegion.from_points(body.get("points") or [])
+        except (ValueError, TypeError) as exc:
+            return _json(400, {"ok": False, "message": str(exc)})
+        region.save(geometry.motion_region_path(self.settings))
+        self.agent.reset_trigger()
+        log.info("motion region saved: %s", region.describe())
+        return _json(200, {
+            "ok": True,
+            "message": f"Saved motion region: {region.describe()}. Motion "
+                       "outside it will not start a recording. The background "
+                       "is relearning now; wait about 20 seconds before testing.",
+            "motion_region": region.to_dict(),
+        })
+
+    def delete_motion_region(self, _body):
+        geometry.motion_region_path(self.settings).unlink(missing_ok=True)
+        self.agent.reset_trigger()
+        log.info("motion region removed")
+        return _json(200, {
+            "ok": True,
+            "message": "Motion region removed. The whole picture counts again. "
+                       "The background is relearning now.",
+        })
 
     # -- lens ------------------------------------------------------------------
     def lens_start(self, body: dict):
@@ -263,10 +298,27 @@ Click them below in order: <b>A</b> near-left, <b>B</b> near-right, <b>C</b> far
 <div id="checkBox" style="display:none"><p>Check: the 0.5&nbsp;m grid should lie flat on the floor,
 through the tape marks and parallel to the hallway. If it does not, the marks or measurements are off.</p>
 <img id="check" style="max-width:100%;border-radius:8px"></div></div>
+<div class="card"><h2>3. Motion region <span id="regionBadge" class="pill"></span></h2>
+<p>Click around the part of the picture where a resident walks, in order, then save.
+Include the resident's whole body, from head to feet. Leave out doors, windows, curtains
+and TVs where you can: motion outside this outline will not start a recording.
+This is separate from the floor marks, which cover only the feet. With no region saved,
+the whole picture counts. Saving or removing a region makes the background relearn,
+so wait about 20 seconds before testing it.</p>
+<div class="stage"><img id="regionStill" alt="camera picture for motion region">
+<canvas id="regionMarks"></canvas></div>
+<div style="margin:.6rem 0">
+<button id="regionRefresh" class="secondary">Take a fresh picture</button>
+<button id="regionUndo" class="secondary">Undo last point</button>
+<button id="regionClear" class="secondary">Clear points</button>
+<button id="regionSave">Save motion region</button>
+<button id="regionDelete" class="secondary">Remove motion region</button></div>
+<div id="regionMsg" class="msg"></div></div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 let pts=[], natural=[0,0], polling=null;
+let regionPts=[], regionNatural=[0,0], savedRegion=null;
 function say(el,text,cls){el.textContent=text||'';el.className='msg '+(cls||'');}
 async function post(url,body){
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
@@ -283,17 +335,53 @@ function draw(){
 }
 function loadStill(){const img=$('still');img.onload=()=>{natural=[img.naturalWidth,img.naturalHeight];draw();};
   img.src='/calibrate/still.jpg?'+Date.now();}
+function drawRegion(){
+  const img=$('regionStill'),c=$('regionMarks');
+  c.width=img.clientWidth;c.height=img.clientHeight;
+  const g=c.getContext('2d');
+  function outline(points,colour,dashed){
+    if(!points||points.length<2)return;
+    g.save();g.lineWidth=3;g.strokeStyle=colour;g.fillStyle=colour;
+    if(dashed)g.setLineDash([8,6]);
+    g.beginPath();points.forEach((p,i)=>i?g.lineTo(p[0]*c.width,p[1]*c.height):g.moveTo(p[0]*c.width,p[1]*c.height));
+    if(points.length>2)g.closePath();g.stroke();g.restore();
+    points.forEach(p=>{g.beginPath();g.arc(p[0]*c.width,p[1]*c.height,5,0,7);g.fill();});
+  }
+  outline(savedRegion,'#8aa3aa',true);
+  outline(regionPts,'#3fb6a8',false);
+}
+function loadRegionStill(){const img=$('regionStill');
+  img.onload=()=>{regionNatural=[img.naturalWidth,img.naturalHeight];drawRegion();};
+  img.src='/calibrate/still.jpg?'+Date.now();}
 $('marks').onclick=e=>{if(pts.length>=4)return;const c=$('marks'),r=c.getBoundingClientRect();
   pts.push([(e.clientX-r.left)*natural[0]/c.width,(e.clientY-r.top)*natural[1]/c.height]);draw();};
 $('undo').onclick=()=>{pts.pop();draw();};
 $('refresh').onclick=()=>{loadStill();};
-window.onresize=draw;
+window.onresize=()=>{draw();drawRegion();};
 $('save').onclick=async()=>{
   if(pts.length!=4)return say($('floorMsg'),'Click all four marks first (A, B, C, D).','bad');
   const j=await post('/calibrate/floor',{points:pts,length_m:+$('len').value,depth_m:+$('dep').value,
     diagonal_m:$('diag').value?+$('diag').value:null});
   say($('floorMsg'),j.message+(j.warnings&&j.warnings.length?' Note: '+j.warnings.join('; ')+'.':''),j.ok?'ok':'bad');
   if(j.ok){pts=[];draw();refresh();}
+};
+$('regionMarks').onclick=e=>{if(regionPts.length>=32)return;
+  const c=$('regionMarks'),r=c.getBoundingClientRect();
+  regionPts.push([(e.clientX-r.left)/c.width,(e.clientY-r.top)/c.height]);drawRegion();};
+$('regionRefresh').onclick=()=>{loadRegionStill();};
+$('regionUndo').onclick=()=>{regionPts.pop();drawRegion();};
+$('regionClear').onclick=()=>{regionPts=[];drawRegion();};
+$('regionSave').onclick=async()=>{
+  if(regionPts.length<3)return say($('regionMsg'),'Click at least three points around the hallway first.','bad');
+  const j=await post('/calibrate/motion-region',{points:regionPts});
+  say($('regionMsg'),j.message,j.ok?'ok':'bad');
+  if(j.ok){savedRegion=regionPts;regionPts=[];drawRegion();refresh();}
+};
+$('regionDelete').onclick=async()=>{
+  if(!confirm('Remove the motion region? The whole picture will count again.'))return;
+  const j=await post('/calibrate/motion-region/delete');
+  say($('regionMsg'),j.message,j.ok?'ok':'bad');
+  if(j.ok){savedRegion=null;regionPts=[];drawRegion();refresh();}
 };
 $('floorDelete').onclick=async()=>{if(!confirm('Remove the floor marks? Speed will fall back to the coverage length, if set.'))return;
   const j=await post('/calibrate/floor/delete');say($('floorMsg'),j.message,j.ok?'ok':'bad');refresh();};
@@ -309,6 +397,9 @@ async function refresh(){
   const s=await (await fetch('/calibrate/state',{cache:'no-store'})).json();
   $('lensBadge').textContent=s.lens?(s.lens.error?'unreadable':'saved'):'none';
   $('floorBadge').textContent=s.floor?(s.floor.error?'unreadable':'saved'):(s.coverage_m?'using coverage length':'none');
+  $('regionBadge').textContent=s.motion_region?(s.motion_region.error?'unreadable':'saved'):'whole picture';
+  savedRegion=s.motion_region&&s.motion_region.points?s.motion_region.points:null;
+  drawRegion();
   const ses=s.lens_session;
   $('lensStart').disabled=!!ses;$('lensCancel').disabled=!ses;$('lensFinish').disabled=!(ses&&ses.ready);
   if(ses){say($('lensInfo'),`${ses.views}/${ses.needed}+ views, picture covered ${Math.round(100*ses.coverage)}%. `+
@@ -321,5 +412,5 @@ async function refresh(){
     $('checkBox').style.display='';$('check').src='/calibrate/check.jpg?'+Date.now();}
   else $('checkBox').style.display='none';
 }
-loadStill();refresh();
+loadStill();loadRegionStill();refresh();
 </script></body></html>"""

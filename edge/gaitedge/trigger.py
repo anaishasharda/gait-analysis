@@ -31,10 +31,11 @@ class TriggerEvent:
 class MotionTrigger:
     """Background-subtraction start/stop with pre-roll."""
 
-    def __init__(self, settings, fps: float):
+    def __init__(self, settings, fps: float, region_points=None):
         import cv2
 
         cfg = settings.data["trigger"]
+        self.region_points = tuple(region_points or ())
         self.analysis_width = int(cfg["analysis_width"])
         self.min_moving = float(cfg["min_moving_frac"])
         self.start_frames = int(cfg["start_frames"])
@@ -48,6 +49,8 @@ class MotionTrigger:
                                                       varThreshold=32,
                                                       detectShadows=False)
         self._kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self._region_mask = None
+        self._region_shape = None
         self._streak = 0
         self._recording = False
         self._clip_start: Optional[float] = None
@@ -67,7 +70,24 @@ class MotionTrigger:
                            interpolation=cv2.INTER_AREA)
         mask = self._bg.apply(small)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel)
+        if self.region_points:
+            region = self._mask_for(mask.shape)
+            return float(np.count_nonzero(mask[region])) / float(np.count_nonzero(region))
         return float(np.count_nonzero(mask)) / mask.size
+
+    def _mask_for(self, shape):
+        if self._region_shape != shape:
+            import cv2
+
+            height, width = shape
+            points = np.array(
+                [(round(x * (width - 1)), round(y * (height - 1)))
+                 for x, y in self.region_points], dtype=np.int32)
+            mask = np.zeros(shape, dtype=np.uint8)
+            cv2.fillPoly(mask, [points], 1)
+            self._region_mask = mask.astype(bool)
+            self._region_shape = shape
+        return self._region_mask
 
     def feed(self, image: np.ndarray, t: float) -> TriggerEvent:
         if self._first_t is None:
@@ -144,10 +164,10 @@ class ManualTrigger:
         return None
 
 
-def make_trigger(settings, fps: float):
+def make_trigger(settings, fps: float, region_points=None):
     mode = settings["trigger.mode"]
     if mode == "continuous":
         return ContinuousTrigger(settings, fps)
     if mode == "manual":
         return ManualTrigger(settings, fps)
-    return MotionTrigger(settings, fps)
+    return MotionTrigger(settings, fps, region_points=region_points)

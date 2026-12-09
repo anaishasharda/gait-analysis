@@ -54,7 +54,9 @@ DEFAULTS: dict[str, Any] = {
         # request (`gaitedge record`); continuous: fixed-length clips forever.
         "mode": "motion",
         "analysis_width": 160,   # motion is judged on a thumbnail this wide
-        "min_moving_frac": 0.02, # share of the thumbnail that must change
+        "min_moving_frac": 0.02, # share of the motion region (or whole
+                                 # thumbnail when no region is marked) that
+                                 # must change
         "start_frames": 6,       # consecutive moving frames to start
         # Stillness before a clip is closed. Long enough to hold a recording
         # open through a turn at the end of the walkway, when the walker is
