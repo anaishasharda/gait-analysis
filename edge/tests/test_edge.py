@@ -1126,3 +1126,29 @@ def test_local_lighting_mainly_inside_region_does_not_start(settings_factory):
     events = [trigger.feed(bright, i / 30).kind for i in range(90, 180)]
     assert "start" not in events
     assert trigger.lighting_resets >= 1
+
+
+def test_slow_local_light_fade_does_not_start(settings_factory):
+    from gaitedge.trigger import MotionTrigger
+
+    settings = settings_factory(trigger__warmup_s=0.5, trigger__pre_roll_s=1.5,
+                                trigger__stop_after_s=1.0)
+    region = [(0.0, 0.0), (0.65, 0.0), (0.65, 1.0), (0.0, 1.0)]
+    trigger = MotionTrigger(settings, fps=30, region_points=region)
+    bright = np.full((180, 320, 3), 30, dtype=np.uint8)
+    bright[:, :208] = 120
+    for i in range(90):
+        assert trigger.feed(bright, i / 30).kind == "idle"
+
+    # The hallway fades over about 1.5 s while the outside wall barely
+    # changes. Broad motion appears before the full brightness signature,
+    # so the start decision has to wait for the signature to form.
+    events = []
+    for step in range(1, 91):
+        frame = bright.copy()
+        fade = min(step, 45) / 45
+        frame[:, :208] = int(120 - 90 * fade)
+        frame[:, 208:] = int(30 - 5 * fade)
+        events.append(trigger.feed(frame, (90 + step) / 30).kind)
+    assert "start" not in events
+    assert trigger.lighting_resets >= 1

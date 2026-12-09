@@ -49,7 +49,9 @@ class MotionTrigger:
         self.stop_after = float(cfg["stop_after_s"])
         self.max_clip = float(cfg["max_clip_s"])
         self.warmup = float(cfg["warmup_s"])
-        self._pre_roll: deque = deque(maxlen=max(1, int(round(cfg["pre_roll_s"] * fps))))
+        self.pre_roll_s = float(cfg["pre_roll_s"])
+        self._pre_roll: deque = deque(
+            maxlen=max(1, int(round(self.pre_roll_s * fps))))
         # Background model with a long memory: a person walking through moves
         # too fast to be absorbed into it, but slow lighting changes are.
         self._bg = self._new_background()
@@ -74,6 +76,7 @@ class MotionTrigger:
         self._brightness_hist = deque(
             maxlen=max(2, int(round(self.fps * 0.75))))
         self.lighting_resets = 0
+        self._lighting_hold_frames = 0
         self.possible_camera_bumps = 0
         self._last_bump_log_t: Optional[float] = None
 
@@ -199,6 +202,7 @@ class MotionTrigger:
                  tile_brightness))
             self._first_t = t
             self._streak = 0
+            self._lighting_hold_frames = 0
             self._pre_roll.clear()
             self.lighting_resets += 1
             if self._recording:
@@ -226,6 +230,21 @@ class MotionTrigger:
             self._pre_roll.append((image, t))
             self._streak = self._streak + 1 if moving else 0
             if self._streak >= self.start_frames:
+                # A fading light can look like broad motion before the full
+                # lighting signature arrives: foreground crosses the motion
+                # threshold while brightness has moved only a few levels.
+                # Hold the start decision briefly while the signature is
+                # forming. Pre-roll keeps buffering, so a real walk is not
+                # lost if this turns out to be a person.
+                lighting_suspect = (
+                    frac >= 0.15 and tile_same_frac >= 0.60
+                    and brightness_jump >= 3.0)
+                hold_limit = int(round(
+                    self.fps * min(1.0, max(0.0, self.pre_roll_s - 0.25))))
+                if lighting_suspect and self._lighting_hold_frames < hold_limit:
+                    self._lighting_hold_frames += 1
+                    return TriggerEvent("idle", [])
+                self._lighting_hold_frames = 0
                 self._recording = True
                 self._clip_start = self._pre_roll[0][1]
                 self._last_motion = t
@@ -249,6 +268,7 @@ class MotionTrigger:
     def _stop(self, reason: str) -> TriggerEvent:
         self._recording = False
         self._streak = 0
+        self._lighting_hold_frames = 0
         self._clip_start = None
         return TriggerEvent("stop", [], reason)
 
