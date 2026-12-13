@@ -32,6 +32,7 @@ from ..config import Config
 from ..pose.schema import GAIT_CRITICAL, HIPS, PL, SHOULDERS, SIDE_LANDMARKS
 from ..pose.to_pixels import leg_length_px
 from . import view as view_module
+from .active import active_frame_mask
 
 Severity = Literal["blocker", "major", "minor"]
 
@@ -99,14 +100,30 @@ def diagnose(extraction, analysis, cfg: Config) -> RecordingReport:
     series = extraction.series
     raw = extraction.raw
     leg_px = leg_length_px(series)
+    active = active_frame_mask(
+        len(raw.detected), cycles=getattr(analysis, "cycles", None),
+        passes=getattr(analysis, "passes", None),
+        segments=getattr(extraction, "segments", None), detected=raw.detected)
+    if not active.any():
+        active = np.ones(len(raw.detected), dtype=bool)
+    detection_rate = float(np.mean(raw.detected[active])) if active.any() else 0.0
+    nose = series.point(PL.NOSE)
+    ankle_y = np.nanmin(
+        series.xy[:, [int(PL.LEFT_ANKLE), int(PL.RIGHT_ANKLE)], 1], axis=1)
+    heights = (nose[:, 1] - ankle_y)[active]
+    heights = heights[np.isfinite(heights)]
+    subject_px = (float(np.median(heights)) if heights.size and extraction.subject_px_height > 0 else extraction.subject_px_height)
 
     measurements: dict = {
-        "subject_height_px": extraction.subject_px_height,
-        "subject_height_frac": _safe_div(extraction.subject_px_height,
-                                         series.video.height),
+        "subject_height_px": subject_px,
+        "subject_height_frac": _safe_div(subject_px, series.video.height),
+        "active_frames": int(np.sum(active)),
+        "clip_frames": int(len(raw.detected)),
+        "_active_mask": active,
         "leg_length_px": leg_px,
         "frame_height": series.video.height,
-        "detection_rate": raw.detection_rate,
+        "detection_rate": detection_rate,
+        "clip_detection_rate": raw.detection_rate,
     }
 
     checks = (
@@ -133,6 +150,7 @@ def diagnose(extraction, analysis, cfg: Config) -> RecordingReport:
         found.extend(result if isinstance(result, list) else [result])
 
     found.sort(key=lambda d: d.rank)
+    measurements.pop("_active_mask", None)
     return RecordingReport(diagnostics=found, measurements=measurements)
 
 
@@ -241,12 +259,15 @@ def _check_framing(extraction, analysis, series, raw, leg_px, cfg, out):
     )
     present = np.isfinite(series.xy[:, critical, :]).all(axis=2)
     fully_visible = (inside & present).all(axis=1)
-    visible_frac = float(np.mean(fully_visible)) if fully_visible.size else 0.0
+    active = out.get("_active_mask")
+    if active is None or len(active) != len(fully_visible) or not np.any(active):
+        active = np.ones(len(fully_visible), dtype=bool)
+    visible_frac = float(np.mean(fully_visible[active])) if np.any(active) else 0.0
     out["fully_visible_frac"] = visible_frac
 
     min_frac = float(cfg["min_fully_visible_frac"])
     if visible_frac < min_frac:
-        usable_s = visible_frac * series.video.duration_s
+        usable_s = visible_frac * float(np.sum(active)) / max(series.fps, 1.0)
         severity: Severity = "blocker" if visible_frac < 0.35 else "major"
         diagnostics.append(Diagnostic(
             code="subject_not_in_frame",
@@ -254,9 +275,8 @@ def _check_framing(extraction, analysis, series, raw, leg_px, cfg, out):
             title="Subject is only in frame for part of the recording",
             detail=(
                 "All the joints needed for gait measurement are visible in only "
-                f"{visible_frac:.0%} of the {series.video.duration_s:.1f}s "
-                f"recording -- about {usable_s:.1f}s of usable walking. The rest "
-                "is the person entering, leaving, or partly out of shot."
+                f"{visible_frac:.0%} of walking frames -- about {usable_s:.1f}s "
+                "of usable walking. Empty pre-roll and tail frames are excluded."
             ),
             fix=(
                 "Start recording once the person is already fully in shot and "
@@ -276,7 +296,8 @@ def _check_framing(extraction, analysis, series, raw, leg_px, cfg, out):
     # height". A tightly framed subject legitimately has their feet close to the
     # bottom edge, and that is good framing rather than a fault.
     near_bottom = np.isfinite(foot_y) & (foot_y < 2.0)
-    clipped_frac = float(np.mean(near_bottom.any(axis=1))) if foot_y.size else 0.0
+    clipped = near_bottom.any(axis=1)
+    clipped_frac = float(np.mean(clipped[active])) if np.any(active) else 0.0
     out["feet_clipped_frac"] = clipped_frac
 
     if clipped_frac > 0.10:
@@ -470,9 +491,13 @@ def _check_identity_switches(extraction, analysis, series, raw, leg_px, cfg, out
 
     hip = series.midpoint(*HIPS)
     finite = np.isfinite(hip).all(axis=1)
+    active = out.get("_active_mask")
+    if active is not None and len(active) == len(finite):
+        finite &= active
     if finite.sum() < 20:
         return None
-    steps = np.linalg.norm(np.diff(hip[finite], axis=0), axis=1) / leg_px
+    consecutive = finite[:-1] & finite[1:]
+    steps = np.linalg.norm(np.diff(hip, axis=0), axis=1)[consecutive] / leg_px
     limit = float(cfg["max_identity_jump_norm"])
     jumps = int(np.sum(steps > limit))
     out["identity_jumps"] = jumps
@@ -576,7 +601,7 @@ def _check_walk_length(extraction, analysis, series, raw, leg_px, cfg, out):
     )
 
 
-def _person_coherence_measurements(series, raw, leg_px):
+def _person_coherence_measurements(series, raw, leg_px, active=None):
     """Anatomy and motion evidence, independent of how clean the clip looks.
 
     The pose model can return a body-shaped answer for furniture.  Ordering
@@ -629,6 +654,8 @@ def _person_coherence_measurements(series, raw, leg_px):
         & np.isfinite(knee[:, 1]) & np.isfinite(ankle_y)
         & np.isfinite(leg) & (leg > 0)
     )
+    if active is not None and len(active) == len(body_valid) and np.any(active):
+        body_valid &= active
     nose_valid = body_valid & np.isfinite(nose[:, 1])
     order = [
         order_fraction(shoulder[:, 1], hip[:, 1], body_valid),
@@ -694,7 +721,7 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
     seated person or a partly cropped body, needs several independent
     recording, anatomy and motion failures before it is rejected.
     """
-    out.update(_person_coherence_measurements(series, raw, leg_px))
+    out.update(_person_coherence_measurements(series, raw, leg_px, out.get("_active_mask")))
     detection_rate = float(out.get(
         "detection_rate", getattr(raw, "detection_rate", 0.0)))
     fully_visible = float(out.get("fully_visible_frac", 0.0))
@@ -760,10 +787,10 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
 
     failed: list[str] = []
     if detection_rate < min_detection:
-        failed.append(f"a pose was found in only {detection_rate:.0%} of frames")
+        failed.append(f"a pose was found in only {detection_rate:.0%} of walking frames")
     if fully_visible < min_visible:
         failed.append(
-            f"all gait joints were in frame in only {fully_visible:.0%} of frames"
+            f"all gait joints were in frame in only {fully_visible:.0%} of walking frames"
         )
     if not np.isfinite(height_frac) or height_frac < min_height:
         if np.isfinite(height_frac):

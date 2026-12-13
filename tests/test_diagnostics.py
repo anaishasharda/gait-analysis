@@ -89,6 +89,15 @@ def test_subject_leaving_frame_is_flagged(cfg):
     assert "usable_seconds" in diagnostic.measured
 
 
+def test_subject_alternating_visibility_is_flagged(cfg):
+    extraction, _ = build_extraction(cfg, **_clean(cfg))
+    for side in ("left", "right"):
+        for joint in ("ankle", "heel", "foot_index"):
+            extraction.series.xy[::2, int(SIDE_LANDMARKS[side][joint])] = np.nan
+    report = diagnose(extraction, analyse(extraction, cfg), cfg)
+    assert "subject_not_in_frame" in report.codes()
+
+
 def test_feet_below_frame_edge_are_flagged(cfg):
     extraction, _ = build_extraction(cfg, **_clean(cfg))
     feet = [int(SIDE_LANDMARKS[s][j]) for s in ("left", "right")
@@ -463,3 +472,18 @@ def test_person_gate_thresholds_come_from_config(cfg):
     }).section("diagnostics")
     assert _check_coherent_person(
         None, None, None, None, None, relaxed, dict(measurements)) is None
+
+
+def test_empty_tail_does_not_dilute_detection_rate(cfg):
+    extraction, _ = build_extraction(cfg, **_clean(cfg))
+    analysis = analyse(extraction, cfg)
+    # Simulate motion-trigger tail: no pose after the walk.
+    extraction.raw.detected[:] = False
+    n = len(extraction.raw.detected)
+    extraction.raw.detected[int(n * 0.3):int(n * 0.7)] = True
+    analysis.passes = []
+    extraction.segments = []
+    report = diagnose(extraction, analysis, cfg)
+    assert report.measurements["clip_detection_rate"] < 0.5
+    assert report.measurements["detection_rate"] > 0.95
+    assert not report.no_coherent_person

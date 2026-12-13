@@ -4,7 +4,7 @@ import numpy as np
 from gaitscreen.pose.schema import PL
 from gaitscreen.pose.to_pixels import to_pixels
 from gaitscreen.quality import assistive_device, score
-from gaitscreen.types import GaitCycle
+from gaitscreen.types import GaitCycle, WalkPass
 from fixtures.synthetic import occlude, synthetic_walk
 
 
@@ -85,7 +85,7 @@ def test_undetected_frames_lower_the_score(cfg):
     raw, _ = synthetic_walk(fps=60.0, n_strides=12)
     raw.detected[:40] = False
     series = to_pixels(raw, cfg)
-    report = score.score_session(series, raw, cfg, cycles=_cycles(12, 12))
+    report = score.score_session(series, raw, cfg, cycles=_cycles(12, 12), passes=[WalkPass(0, len(raw.detected), 1)])
 
     assert report.components["detection_rate"] < 1.0
     assert any("pose was found in only" in note for note in report.notes)

@@ -21,6 +21,7 @@ from ..config import Config
 from ..pose.schema import GAIT_CRITICAL
 from ..types import GaitCycle, PixelSeries, QualityReport, RawLandmarks
 from . import assistive_device as device_module
+from .active import active_frame_mask
 
 
 def score_session(
@@ -29,6 +30,7 @@ def score_session(
     cfg: Config,
     *,
     cycles: Optional[Sequence[GaitCycle]] = None,
+    passes=None,
     n_passes: Optional[int] = None,
     declared_device: Optional[str] = None,
     extra_notes: Optional[Sequence[str]] = None,
@@ -41,7 +43,11 @@ def score_session(
     # --- landmark visibility on the joints segmentation depends on --------
     critical = list(GAIT_CRITICAL)
     visibility = raw.visibility[:, critical]
-    seen = visibility[raw.detected] if raw.detected.any() else visibility
+    active = active_frame_mask(len(raw.detected), cycles=cycles, passes=passes, detected=raw.detected)
+    if not active.any():
+        active = np.ones(len(raw.detected), dtype=bool)
+    seen_mask = raw.detected & active
+    seen = visibility[seen_mask] if seen_mask.any() else visibility[active]
     mean_visibility = float(np.mean(seen)) if seen.size else 0.0
     components["landmark_visibility"] = _clip01(mean_visibility)
     # Mean visibility only just above the per-sample rejection threshold means a
@@ -89,11 +95,12 @@ def score_session(
         )
 
     # --- pose detection rate ---------------------------------------------
-    components["detection_rate"] = _clip01(raw.detection_rate)
-    if raw.detection_rate < 0.95:
+    detection_rate = float(np.mean(raw.detected[active])) if active.any() else 0.0
+    components["detection_rate"] = _clip01(detection_rate)
+    if detection_rate < 0.95:
         notes.append(
-            f"a pose was found in only {raw.detection_rate:.0%} of frames; the "
-            "subject may leave the frame or be partly out of view"
+            f"a pose was found in only {detection_rate:.0%} of walking frames; "
+            "the subject may leave the frame or be partly out of view"
         )
 
     # --- assistive device -------------------------------------------------

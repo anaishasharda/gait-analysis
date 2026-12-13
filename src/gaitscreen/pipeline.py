@@ -337,7 +337,7 @@ def _analyse_once(extraction: Extraction, cfg: Config, *, declared_device=None):
     coronal = analysis.view is not None and analysis.view.kind == view_module.CORONAL
     quality = score_session(
         extraction.series, extraction.raw, cfg,
-        cycles=None if coronal else analysis.cycles,
+        cycles=None if coronal else analysis.cycles, passes=analysis.passes,
         n_passes=analysis.metrics.n_passes if coronal else None,
         declared_device=declared_device,
     )
