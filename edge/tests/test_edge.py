@@ -487,7 +487,11 @@ def test_live_view_serves_page_status_and_frames():
     preview = Preview(port=0, fps=100, status=lambda: {"device": "d1", "recording": True})
     base = f"http://127.0.0.1:{preview.port}"
     try:
-        assert b"gaitedge" in urllib.request.urlopen(base + "/").read()
+        page = urllib.request.urlopen(base + "/").read()
+        assert b"gaitedge" in page
+        # The health tooltip joins issue messages with a JS newline escape;
+        # a literal newline inside the JS string breaks the whole page script.
+        assert b"join('\\n')" in page
         assert json.loads(urllib.request.urlopen(base + "/status").read())["device"] == "d1"
         frame = np.full((720, 1280, 3), 90, np.uint8)
         preview.offer(frame, recording_s=3.0, motion=0.05)

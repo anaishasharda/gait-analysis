@@ -88,7 +88,7 @@ async function poll(){
     if(h){
       hp.className='pill '+(h.status==='ok'?'on':h.status==='error'?'paused':'off');
       hp.textContent='health '+h.status;
-      hp.title=(h.issues||[]).map(i=>i.message).join('\n');
+      hp.title=(h.issues||[]).map(i=>i.message).join('\\n');
     }else{hp.textContent='';}
     document.getElementById('motion').textContent=
       s.motion==null?'':'motion '+(100*s.motion).toFixed(1)+'%';
