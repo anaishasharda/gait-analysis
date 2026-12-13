@@ -76,15 +76,25 @@ class SessionArtifacts:
         return json.loads(self.meta_path.read_text(encoding="utf-8"))
 
     # -- raw landmarks ---------------------------------------------------
-    def save_raw_landmarks(self, raw: RawLandmarks) -> Path:
-        """Write the raw archive as one wide row per frame."""
+    def save_raw_landmarks(self, raw: RawLandmarks, frame_mask=None) -> Path:
+        """Write the raw archive as one wide row per frame.
+
+        With a walk-zone frame mask, landmarks outside included strides are
+        discarded before writing: rows remain for timing, but positions do not.
+        """
         self.ensure()
         n = raw.n_frames
         block = np.concatenate(
             [raw.xy, raw.z[..., None], raw.visibility[..., None]], axis=2
-        )  # (n, 33, 4)
+        ).astype(float)  # (n, 33, 4)
+        detected = raw.detected.copy()
+        if frame_mask is not None:
+            mask = np.asarray(frame_mask, dtype=bool)
+            if mask.shape[0] == n:
+                block[~mask] = np.nan
+                detected[~mask] = False
         frame = pd.DataFrame(block.reshape(n, -1), columns=_LANDMARK_COLUMNS)
-        frame.insert(0, "detected", raw.detected)
+        frame.insert(0, "detected", detected)
         # Which rows are real frames and which stand in for frames the camera
         # skipped. Without it a reprocessed session would re-run its gap
         # rows as if they were undetected poses, and the overlay could not

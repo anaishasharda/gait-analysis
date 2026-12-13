@@ -18,8 +18,9 @@ from ..segmentation import cycles as cycles_module
 from ..segmentation import direction as direction_module
 from ..segmentation.events import (EventSet, detect_events,
                                    independent_cadence_spm)
-from ..types import (AngleCurves, GaitCycle, GaitEvent, SessionMetrics,
-                     WalkPass)
+from ..types import (CORE_METRICS, AngleCurves, GaitCycle, GaitEvent,
+                     SessionMetrics, WalkPass)
+from ..walk_zone import apply_walk_zone
 from . import angles as angles_module
 from . import asymmetry as asymmetry_module
 from . import coronal as coronal_module
@@ -42,6 +43,7 @@ class SessionAnalysis:
     camera_side: str | None = None
     view: "ViewClassification | None" = None
     event_agreement_ms: float | None = None
+    walk_zone: dict = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -153,6 +155,19 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
             notes.append(event_set.note)
 
     all_cycles.sort(key=lambda c: c.t_start)
+    walk_zone = apply_walk_zone(series, all_events, all_cycles, extraction, cfg)
+    if walk_zone.get("enabled"):
+        if walk_zone.get("summary"):
+            notes.append("walk zone: " + walk_zone["summary"])
+        if walk_zone.get("low_confidence"):
+            notes.append(
+                "more than half of included strides used the ankle fallback "
+                "for footfall position, so this walk is low confidence")
+        if walk_zone.get("withheld"):
+            notes.append(
+                f"only {walk_zone['included_strides']} strides fell inside "
+                f"the floor rectangle; at least {walk_zone['min_strides']} "
+                "are needed, so gait metrics are withheld")
     summary = cycles_module.summarise(all_cycles)
     camera_side = next((p.camera_side for p in passes if p.camera_side), None)
 
@@ -163,9 +178,17 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
     _fill_temporal(metrics, all_events, all_cycles, cfg, series.fps, notes,
                    drop_rate_pct=series.video.drop_rate_pct)
     _fill_spatial(metrics, extraction, series, all_events, all_cycles, passes,
-                  cfg, camera_side, notes)
+                  cfg, camera_side, notes, walk_zone=walk_zone)
     _fill_trunk(metrics, series, all_cycles, passes, notes)
 
+    if walk_zone.get("withheld"):
+        reason = (
+            f"only {walk_zone['included_strides']} strides fell inside the "
+            f"floor rectangle; at least {walk_zone['min_strides']} are needed")
+        for metric in (*CORE_METRICS, "step_time_asymmetry_pct"):
+            metrics.mark_unavailable(metric, reason)
+        metrics.stride_time_mean_s = None
+        metrics.stride_time_sd_s = None
     _check_internal_consistency(metrics, notes)
     _check_limb_interleaving(all_cycles, metrics, notes)
     reference_cadence = independent_cadence_spm(series, cfg)
@@ -191,6 +214,7 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
         view=view,
         camera_side=camera_side,
         event_agreement_ms=float(np.mean(agreements)) if agreements else None,
+        walk_zone=walk_zone,
         notes=notes,
     )
 
@@ -364,7 +388,7 @@ def _fill_temporal(
 
 def _fill_spatial(
     metrics: SessionMetrics, extraction, series, events, cycles, passes,
-    cfg: Config, camera_side, notes: list[str],
+    cfg: Config, camera_side, notes: list[str], walk_zone: dict | None = None,
 ) -> None:
     measures = spatiotemporal.step_measures(series, events, cycles, passes)
     result = asymmetry_module.compute(measures, camera_side=camera_side)
@@ -404,9 +428,13 @@ def _fill_spatial(
         metrics.mark_unavailable("gait_speed_mps", reason)
         return
 
-    value, reason = spatiotemporal.gait_speed_mps(
-        series, passes, cfg, extraction.calibration
-    )
+    if walk_zone and walk_zone.get("enabled") and walk_zone.get("boundary_rule") == "strict":
+        value = spatiotemporal.gait_speed_from_cycles(cycles)
+        reason = None if value is not None else "no included stride had a measured footfall distance"
+    else:
+        value, reason = spatiotemporal.gait_speed_mps(
+            series, passes, cfg, extraction.calibration
+        )
     if value is None:
         metrics.mark_unavailable("gait_speed_mps", reason or "")
     else:

@@ -19,8 +19,10 @@ trigger:
   stop_after_s: 8.0           # hold the clip open through a turn out of frame
   min_clip_s: 4.0
   max_clip_s: 90.0
-  # Mark the hallway polygon at /calibrate. Motion outside it is ignored.
-  # With no region saved, motion anywhere in the picture counts.
+  extension_stride_m: 0.7    # trigger-only extension beyond floor rectangle
+  body_height_margin_frac: 0.15
+  # Manual hallway polygon at /calibrate overrides the derived trigger region.
+  # With no manual region, floor rectangle + extensions + body height is used.
   # The start threshold is a share of the marked region, so a smaller region
   # makes the same person a larger share and the trigger more sensitive.
   lighting_change_frac: 0.35  # heavy change both inside and outside the
@@ -29,6 +31,7 @@ trigger:
                                   # lighting; without it, treat as motion
 
 record:
+  blackout_outside_motion_region: true  # pilot privacy default
   codec: h264                 # set to mjpeg if `gaitedge bench` says h264 is too slow
 
 processing:

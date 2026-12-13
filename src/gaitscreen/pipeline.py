@@ -41,6 +41,7 @@ from .storage.repository import SessionRecord, SessionRepository, make_session_i
 from .types import (CORE_METRICS, PixelSeries, QualityReport, RawLandmarks,
                     SpeedFeasibility, VideoInfo)
 from .version import ALGO_VERSION
+from .walk_zone import public_report as walk_zone_public_report
 
 
 @dataclass
@@ -61,6 +62,8 @@ class Extraction:
     # Lens model the landmarks were corrected with, if any. ``raw`` stays as
     # the camera saw it (and as archived); ``series`` is corrected.
     lens: Optional["LensModel"] = None
+    floor_setup: object = None
+    camera_view: dict = field(default_factory=dict)
 
     @property
     def warnings(self) -> list[str]:
@@ -93,6 +96,8 @@ def extract_session(
     progress: Optional[callable] = None,
     check_camera_motion: bool = True,
     lens: Optional["LensModel"] = None,
+    floor_setup=None,
+    camera_view: Optional[dict] = None,
 ) -> Extraction:
     """Run stage 1 over one video file.
 
@@ -115,7 +120,9 @@ def extract_session(
             note="camera-motion check skipped",
         )
 
-    return extraction_from_raw(raw, cfg, motion=motion, calibration=calibration, lens=lens)
+    return extraction_from_raw(
+        raw, cfg, motion=motion, calibration=calibration, lens=lens,
+        floor_setup=floor_setup, camera_view=camera_view)
 
 
 def extraction_from_raw(
@@ -125,6 +132,8 @@ def extraction_from_raw(
     motion: Optional[CameraMotion] = None,
     calibration: Optional[Calibration] = None,
     lens: Optional["LensModel"] = None,
+    floor_setup=None,
+    camera_view: Optional[dict] = None,
 ) -> Extraction:
     """Everything in stage 1 after pose estimation.
 
@@ -168,6 +177,8 @@ def extraction_from_raw(
         subject_px_height=subject_pixel_height(series),
         view=view,
         lens=lens,
+        floor_setup=floor_setup,
+        camera_view=dict(camera_view or {}),
     )
 
 
@@ -221,6 +232,8 @@ def analyse_video(
     progress: Optional[callable] = None,
     check_camera_motion: bool = True,
     lens: Optional["LensModel"] = None,
+    floor_setup=None,
+    camera_view: Optional[dict] = None,
 ) -> SessionResult:
     """Run the whole pipeline over one video.
 
@@ -232,6 +245,7 @@ def analyse_video(
     extraction = extract_session(
         video_path, cfg, calibration=calibration, project_root=project_root,
         progress=progress, check_camera_motion=check_camera_motion, lens=lens,
+        floor_setup=floor_setup, camera_view=camera_view,
     )
     return analyse_extraction(
         extraction, cfg, user_id=user_id, session_date=session_date,
@@ -300,6 +314,7 @@ def analyse_extraction(
         analysis.metrics, quality,
         history if history is not None else pd.DataFrame(), cfg,
         view_kind=analysis.view.kind if analysis.view else None,
+        measurement_hash=(analysis.walk_zone or {}).get("measurement_hash"),
     )
 
     return SessionResult(
@@ -331,6 +346,13 @@ def _analyse_once(extraction: Extraction, cfg: Config, *, declared_device=None):
     # attempted. They run before flagging so a hallucinated body can be
     # rejected before any metric is compared with a threshold or baseline.
     recording = diagnose(extraction, analysis, cfg)
+    if (analysis.walk_zone or {}).get("low_confidence"):
+        quality.low_confidence = True
+        quality.low_confidence_reason = "walk_zone_ankle_fallback"
+        quality.components["walk_zone_ankle_fallback"] = 0.0
+        quality.notes.append(
+            "more than half of included strides used the ankle fallback for "
+            "footfall position, so this walk is low confidence")
     return analysis, quality, recording
 
 
@@ -353,6 +375,8 @@ def _retry_lower_visibility(extraction: Extraction, cfg: Config):
         motion=extraction.camera_motion,
         calibration=extraction.calibration,
         lens=extraction.lens,
+        floor_setup=extraction.floor_setup,
+        camera_view=extraction.camera_view,
     )
     return retry_extraction, retry_cfg
 
@@ -436,6 +460,7 @@ def persist_session(
             "max_gap_frames": info.max_gap_frames,
         },
         "cycle_summary": result.analysis.cycle_summary,
+        "walk_zone": walk_zone_public_report(result.analysis.walk_zone),
         "range_of_motion": result.analysis.range_of_motion,
         "camera_side": result.analysis.camera_side,
         "view_kind": result.analysis.view.kind if result.analysis.view else None,
@@ -450,7 +475,8 @@ def persist_session(
         "recording_measurements": result.diagnostics.measurements,
     })
     if cfg["storage.keep_raw_landmarks"]:
-        artifacts.save_raw_landmarks(result.extraction.raw)
+        mask = (result.analysis.walk_zone or {}).get("_included_frame_mask")
+        artifacts.save_raw_landmarks(result.extraction.raw, frame_mask=mask)
     artifacts.save_angle_curves(result.analysis.angles)
     result.artifacts_dir = str(artifacts.dir)
 
@@ -472,6 +498,7 @@ def persist_session(
         video_height=info.height,
         camera_side=result.analysis.camera_side,
         view_kind=result.analysis.view.kind if result.analysis.view else None,
+        measurement_hash=(result.analysis.walk_zone or {}).get("measurement_hash"),
         assistive_device=result.assistive_device,
         speed_feasibility={
             "feasible": speed.feasible,

@@ -265,6 +265,11 @@ class GaitCycle:
     contra_toe_off_t: Optional[float] = None
     contra_heel_strike_t: Optional[float] = None
     ipsi_toe_off_t: Optional[float] = None
+    #: Walk-zone audit fields. Positions are transient analysis data and are
+    #: not written to result.json; only counts and reasons are reported.
+    footfall_floor_m: list[tuple[float, float]] = field(default_factory=list)
+    ankle_fallback: bool = False
+    walk_zone_reason: Optional[str] = None
 
     @property
     def duration_s(self) -> float:

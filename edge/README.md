@@ -294,11 +294,21 @@ fix the whole floor plane, and speed is then taken from the feet wherever
 they are in the marked area.
 
 * Tape a rectangle on the walking path: as long as the picture shows, as
-  deep as the strip people walk in. Measure length, depth and (optional,
-  catches a rectangle that is not square) one diagonal.
+  deep as the strip people walk in. Measure length, depth and one diagonal;
+  the diagonal must agree within about 2%.
 * On the page, click the tape in order A near-left, B near-right, C
-  far-right, D far-left; enter the sizes; save. Marks in the wrong order,
-  crossed, or not a rectangle are refused with the reason.
+  far-right, D far-left; enter the sizes; do the installer test walk, note
+  body height at near and far edges, confirm it, then save. Marks in the
+  wrong order, crossed, or not a rectangle are refused with the reason.
+* The rectangle is the trusted measurement area. A stride counts only when
+  all three footfalls land inside it. The trigger region is derived from the
+  rectangle plus about one stride at each end and body height; extensions are
+  recorded for entry/exit context but never measured. A manually marked
+  motion region overrides the derived trigger region.
+* Privacy default: only the walking area is recorded; everything else in the
+  picture is blacked out before anything is saved. The trigger still sees the
+  whole frame so lighting changes can be told from a person. Lens
+  calibration and calibration-page stills use the full picture.
 * Check the 0.5 m grid drawn back onto the picture: it should lie on the
   floor, through the tape, parallel to the hallway.
 * Re-mark after moving or knocking the camera. Do the lens first on a wide

@@ -212,6 +212,19 @@ def gait_speed_mps(
     return float(np.average(speeds, weights=weights)), None
 
 
+def gait_speed_from_cycles(cycles: list[GaitCycle]) -> float | None:
+    """Median stride length / stride time for walk-zone included strides."""
+    values = []
+    for cycle in cycles:
+        if not cycle.valid or len(cycle.footfall_floor_m) != 3:
+            continue
+        start = np.asarray(cycle.footfall_floor_m[0], dtype=float)
+        end = np.asarray(cycle.footfall_floor_m[2], dtype=float)
+        if cycle.duration_s > 0 and np.isfinite([start, end]).all():
+            values.append(float(np.linalg.norm(end - start) / cycle.duration_s))
+    return float(np.median(values)) if values else None
+
+
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------

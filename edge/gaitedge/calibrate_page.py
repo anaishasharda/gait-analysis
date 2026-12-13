@@ -135,6 +135,10 @@ class _Page:
         if not size:
             return _json(409, {"ok": False, "message": "the camera is not running yet"})
         w, h = size
+        if not body.get("diagonal_m"):
+            return _json(400, {"ok": False, "message": "Measure diagonal A-C; it must agree within about 2%."})
+        if not body.get("test_walk_confirmed"):
+            return _json(400, {"ok": False, "message": "Do the installer test walk and confirm it before saving."})
         try:
             setup = FloorSetup.from_pixels(
                 body.get("points") or [], w, h, length_m=float(body.get("length_m") or 0),
@@ -142,9 +146,14 @@ class _Page:
                 diagonal_m=float(body["diagonal_m"]) if body.get("diagonal_m") else None,
                 lens=_lens_or_none(self.settings, w, h))
             setup.calibration_for(w, h, lens=_lens_or_none(self.settings, w, h))
+            setup.body_height_near_frac = float(body["body_height_near_frac"]) if body.get("body_height_near_frac") else None
+            setup.body_height_far_frac = float(body["body_height_far_frac"]) if body.get("body_height_far_frac") else None
+            from datetime import datetime, timezone
+            setup.validated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         except (CalibrationError, ValueError, TypeError) as exc:
             return _json(400, {"ok": False, "message": str(exc)})
         setup.save(geometry.floor_path(self.settings))
+        self.agent.reset_trigger()
         log.info("floor marks saved: %s%s", setup.describe(),
                  f" ({setup.notes})" if setup.notes else "")
         return _json(200, {"ok": True, "message": f"Saved: {setup.describe()}. Used from the "
@@ -295,12 +304,15 @@ Recording pauses meanwhile.</p>
 as long along the walk as the picture shows, as deep as the strip people walk in.
 Click them below in order: <b>A</b> near-left, <b>B</b> near-right, <b>C</b> far-right,
 <b>D</b> far-left ("near" = closer to the camera). Measure the rectangle; the diagonal
-(A to C) is optional but catches a rectangle that is not square.</p>
+(A to C) is required and must agree within about 2%. Do an installer test walk, note body height as a fraction of picture height at near and far edges, then confirm it.</p>
 <div class="stage"><img id="still" alt="camera picture"><canvas id="marks"></canvas></div>
 <div style="margin:.6rem 0">
 <label>Length A&ndash;B (m) <input id="len" type="number" step="0.01" min="1"></label>
 <label>Depth A&ndash;D (m) <input id="dep" type="number" step="0.01" min="0.3"></label>
-<label>Diagonal A&ndash;C (m, optional) <input id="diag" type="number" step="0.01"></label></div>
+<label>Diagonal A&ndash;C (m) <input id="diag" type="number" step="0.01"></label>
+<label>Body height near (fraction) <input id="bodyNear" type="number" step="0.01" min="0.1" max="1"></label>
+<label>Body height far (fraction) <input id="bodyFar" type="number" step="0.01" min="0.1" max="1"></label>
+<label><input id="testWalk" type="checkbox"> Installer test walk confirmed</label></div>
 <button id="refresh" class="secondary">Take a fresh picture</button>
 <button id="undo" class="secondary">Undo last mark</button>
 <button id="save">Save floor marks</button>
@@ -317,8 +329,7 @@ If a light switches on and both inside and outside change heavily at once, that 
 treated as a lighting change, not a walk, and the background relearns.
 The start threshold is a share of this outline, so a smaller outline makes the same
 person a larger share and the trigger more sensitive.
-This is separate from the floor marks, which cover only the feet. With no region saved,
-the whole picture counts. Saving or removing a region makes the background relearn,
+If no manual region is saved, the trigger region is derived from the floor rectangle plus about one stride at each end and body height. Manual region overrides it. Only the walking area is recorded; everything else is blacked out before saving. Saving or removing a region makes the background relearn,
 so wait about 20 seconds before testing it.</p>
 <div class="stage"><img id="regionStill" alt="camera picture for motion region">
 <canvas id="regionMarks"></canvas></div>
@@ -376,7 +387,10 @@ window.onresize=()=>{draw();drawRegion();};
 $('save').onclick=async()=>{
   if(pts.length!=4)return say($('floorMsg'),'Click all four marks first (A, B, C, D).','bad');
   const j=await post('/calibrate/floor',{points:pts,length_m:+$('len').value,depth_m:+$('dep').value,
-    diagonal_m:$('diag').value?+$('diag').value:null});
+    diagonal_m:$('diag').value?+$('diag').value:null,
+    body_height_near_frac:$('bodyNear').value?+$('bodyNear').value:null,
+    body_height_far_frac:$('bodyFar').value?+$('bodyFar').value:null,
+    test_walk_confirmed:$('testWalk').checked});
   say($('floorMsg'),j.message+(j.warnings&&j.warnings.length?' Note: '+j.warnings.join('; ')+'.':''),j.ok?'ok':'bad');
   if(j.ok){pts=[];draw();refresh();}
 };

@@ -42,7 +42,7 @@ from .model import Calibration, CalibrationError
 MIN_LENGTH_M, MIN_DEPTH_M = 1.0, 0.3
 MAX_SIDE_M = 30.0
 #: A measured diagonal this far from the rectangle's is not a rectangle.
-DIAGONAL_TOLERANCE = 0.03
+DIAGONAL_TOLERANCE = 0.02
 
 
 @dataclass
@@ -56,6 +56,10 @@ class FloorSetup:
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
     notes: str = ""
+    boundary_rule: str = "auto"  # auto | strict | hip_midpoint
+    body_height_near_frac: Optional[float] = None
+    body_height_far_frac: Optional[float] = None
+    validated_at: Optional[str] = None
 
     @classmethod
     def from_pixels(cls, pixels: Sequence[Sequence[float]], width: int, height: int, *,
@@ -180,7 +184,11 @@ class FloorSetup:
     def to_dict(self) -> dict:
         return {"kind": "gaitscreen.floor/1", "points": self.points, "length_m": self.length_m,
                 "depth_m": self.depth_m, "diagonal_m": self.diagonal_m, "width": self.width,
-                "height": self.height, "created_at": self.created_at, "notes": self.notes}
+                "height": self.height, "created_at": self.created_at, "notes": self.notes,
+                "boundary_rule": self.boundary_rule,
+                "body_height_near_frac": self.body_height_near_frac,
+                "body_height_far_frac": self.body_height_far_frac,
+                "validated_at": self.validated_at}
 
     @classmethod
     def from_dict(cls, data: dict) -> "FloorSetup":
@@ -188,7 +196,11 @@ class FloorSetup:
                    length_m=float(data["length_m"]), depth_m=float(data["depth_m"]),
                    width=int(data["width"]), height=int(data["height"]),
                    diagonal_m=data.get("diagonal_m"), created_at=data.get("created_at", ""),
-                   notes=data.get("notes", ""))
+                   notes=data.get("notes", ""),
+                   boundary_rule=data.get("boundary_rule", "auto"),
+                   body_height_near_frac=data.get("body_height_near_frac"),
+                   body_height_far_frac=data.get("body_height_far_frac"),
+                   validated_at=data.get("validated_at"))
 
     def save(self, path: str | Path) -> Path:
         path = Path(path)

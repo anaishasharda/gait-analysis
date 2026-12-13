@@ -82,8 +82,13 @@ DEFAULTS: dict[str, Any] = {
         "min_clip_s": 4.0,       # shorter clips are discarded (passers-by)
         "max_clip_s": 90.0,      # a clip is cut here regardless
         "warmup_s": 3.0,         # ignore motion while the camera settles
+        "extension_stride_m": 0.7,  # trigger-only extension beyond floor rectangle
+        "body_height_margin_frac": 0.15,
     },
     "record": {
+        # Pilot privacy default: black out everything outside the motion
+        # region before writing the clip. Trigger still sees whole frame.
+        "blackout_outside_motion_region": True,
         "codec": "h264",         # h264 (small files) or mjpeg (light on CPU)
         "crf": 23,
         "preset": "ultrafast",

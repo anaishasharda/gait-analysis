@@ -83,6 +83,7 @@ class Agent:
         self._frame_times: collections.deque = collections.deque()
         self._camera_info: Optional[dict] = None
         self._trigger = None
+        self._region_points = None
         self._analysis_failures = 0
         self._last_analysis_error: Optional[str] = None
         self._camera_stale_logged = False
@@ -365,17 +366,17 @@ class Agent:
 
         region_points = None
         try:
-            region = geometry.load_motion_region(self.settings)
+            width = int(self.settings["camera.width"])
+            height = int(self.settings["camera.height"])
+            if int(self.settings["camera.rotate"]) in (90, 270):
+                width, height = height, width
+            region = geometry.effective_motion_region(self.settings, width, height)
             if region is not None:
-                warning = region.view_warning(self.settings)
-                if warning:
-                    log.warning("%s; whole picture counts until it is "
-                                "marked again", warning)
-                else:
-                    region_points = region.points
-                    log.info("motion region: %s", region.describe())
+                region_points = region.points
+                log.info("motion region: %s", region.describe())
         except Exception as exc:  # noqa: BLE001
             log.warning("motion region not used: %s", exc)
+        self._region_points = region_points
         return make_trigger(
             self.settings, float(self.settings["camera.fps"]),
             region_points=region_points)
@@ -385,10 +386,12 @@ class Agent:
         job = self.spool.new_job(s.device_id, trigger=reason,
                                  camera={"width": source.width, "height": source.height,
                                          "fps": float(s["camera.fps"])})
+        blackout = (getattr(self, "_region_points", None)
+                    if s.get("record.blackout_outside_motion_region", True) else None)
         writer = BackgroundWriter(ClipWriter(
             job.clip, source.width, source.height, fps=float(s["camera.fps"]),
             codec=s["record.codec"], crf=int(s["record.crf"]),
-            preset=str(s["record.preset"]),
+            preset=str(s["record.preset"]), blackout_polygon=blackout,
         ))
         self.recording.set()
         self._clip_started = time.monotonic()
@@ -731,6 +734,11 @@ class Agent:
             if isinstance(value, str) and ("not used" in value or "unreadable" in value):
                 issues.append(health_mod.issue(
                     f"calibration_{key}", "warning", f"{key}: {value}"))
+        if self.settings.get("record.blackout_outside_motion_region", True) \
+                and not getattr(self, "_region_points", None):
+            issues.append(health_mod.issue(
+                "blackout_no_region", "warning",
+                "blackout enabled but no region; full frame is being recorded"))
 
         counts = self.spool.counts()
         oldest_pending_s = None
@@ -856,9 +864,19 @@ def record_once(settings: Settings, *, seconds: float) -> Optional[Job]:
     spool = Spool(settings.root / "spool")
     source = open_source(settings)
     job = spool.new_job(settings.device_id, trigger="manual")
+    blackout = None
+    if settings.get("record.blackout_outside_motion_region", True):
+        try:
+            from . import geometry
+            region = geometry.effective_motion_region(
+                settings, source.width, source.height)
+            blackout = region.points if region is not None else None
+        except Exception:
+            blackout = None
     writer = ClipWriter(job.clip, source.width, source.height,
                         fps=float(settings["camera.fps"]), codec=settings["record.codec"],
-                        crf=int(settings["record.crf"]), preset=str(settings["record.preset"]))
+                        crf=int(settings["record.crf"]), preset=str(settings["record.preset"]),
+                        blackout_polygon=blackout)
     start = None
     try:
         for image, t in source.frames():

@@ -65,6 +65,7 @@ def evaluate(
     cfg: Config,
     *,
     view_kind: str | None = None,
+    measurement_hash: str | None = None,
 ) -> FlagResult:
     """Run every flagging rule for one session.
 
@@ -81,6 +82,8 @@ def evaluate(
     """
     result = FlagResult()
     history = _same_view(history, view_kind)
+    if measurement_hash and not history.empty and "measurement_hash" in history:
+        history = history[history["measurement_hash"] == measurement_hash]
     result.flags.extend(absolute_module.evaluate(metrics, cfg))
 
     for metric in CORE_METRICS:

@@ -32,16 +32,31 @@ import numpy as np
 TIME_BASE = Fraction(1, 1000)
 
 
+def blackout_outside_polygon(image_bgr: np.ndarray, polygon) -> np.ndarray:
+    """Copy of frame with pixels outside normalized polygon set to zero."""
+    import cv2
+
+    height, width = image_bgr.shape[:2]
+    points = np.array(
+        [(round(float(x) * (width - 1)), round(float(y) * (height - 1)))
+         for x, y in polygon], dtype=np.int32)
+    mask = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillPoly(mask, [points], 1)
+    return image_bgr * mask[:, :, None]
+
+
 class ClipWriter:
     """Synchronous encoder: one frame in, one frame written."""
 
     def __init__(self, path: Path, width: int, height: int, *, fps: float,
-                 codec: str = "h264", crf: int = 23, preset: str = "ultrafast"):
+                 codec: str = "h264", crf: int = 23, preset: str = "ultrafast",
+                 blackout_polygon=None):
         import av
 
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.width, self.height = int(width), int(height)
+        self.blackout_polygon = tuple(blackout_polygon or ()) or None
         self._container = av.open(str(self.path), mode="w", format="matroska")
         if codec == "h264":
             stream = self._container.add_stream("libx264", rate=int(round(fps)))
@@ -86,6 +101,8 @@ class ClipWriter:
         if pts <= self._last_pts:
             pts = self._last_pts + 1
         self._last_pts = pts
+        if self.blackout_polygon:
+            image_bgr = blackout_outside_polygon(image_bgr, self.blackout_polygon)
         frame = av.VideoFrame.from_ndarray(image_bgr, format="bgr24")
         frame.pts = pts
         frame.time_base = TIME_BASE

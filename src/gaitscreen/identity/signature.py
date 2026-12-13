@@ -40,12 +40,22 @@ _SIDES = {
 
 
 def walk_signature(series: PixelSeries, metrics: Optional[SessionMetrics],
-                   view_kind: Optional[str], cfg: Config) -> dict:
+                   view_kind: Optional[str], cfg: Config,
+                   frame_mask=None) -> dict:
     """The signature of one walk, as plain JSON-ready data.
 
     A trait the recording cannot support (too few clear frames of the joints
     it needs) is ``None`` rather than a guess; the matcher skips it.
     """
+    if frame_mask is not None:
+        import numpy as _np
+        mask = _np.asarray(frame_mask, dtype=bool)
+        if mask.shape[0] == series.n_frames and mask.any():
+            series = PixelSeries(
+                t=series.t[mask], xy=series.xy[mask],
+                visibility=series.visibility[mask], valid=series.valid[mask],
+                video=series.video,
+                camera_gap=None if series.camera_gap is None else series.camera_gap[mask])
     min_frames = int(cfg.get("identity.walk.min_frames", 30))
     min_vis = float(cfg.get("identity.walk.min_visibility", 0.6))
 
@@ -115,8 +125,10 @@ def _head_to_torso(series: PixelSeries, min_vis: float, min_frames: int) -> Opti
 def signature_from_result(result, cfg: Config) -> dict:
     """The signature of an analysed :class:`~gaitscreen.pipeline.SessionResult`."""
     view = result.analysis.view or result.extraction.view
+    mask = (getattr(result.analysis, "walk_zone", {}) or {}).get("_included_frame_mask")
     return walk_signature(result.extraction.series, result.analysis.metrics,
-                          view.kind if view is not None else None, cfg)
+                          view.kind if view is not None else None, cfg,
+                          frame_mask=mask)
 
 
 def _finite(value) -> Optional[float]:

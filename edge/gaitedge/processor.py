@@ -46,12 +46,19 @@ def analyse_file(settings: Settings, video: Path, out_dir: Path, *,
 
     info = video_io.probe(video, cfg)
     calibration, lens, geometry_report = geometry.for_video(settings, info.width, info.height)
+    floor_setup = geometry_report.pop("_floor_setup", None)
 
     started = time.time()
     result = analyse_video(
         video, cfg, user_id=UNASSIGNED, calibration=calibration,
         project_root=settings.root, progress=progress,
-        check_camera_motion=True, lens=lens,
+        check_camera_motion=True, lens=lens, floor_setup=floor_setup,
+        camera_view={
+            "backend": settings["camera.backend"],
+            "sensor_mode": settings["camera.sensor_mode"],
+            "rotate": settings["camera.rotate"],
+            "width": info.width, "height": info.height,
+        },
     )
     analysis_s = time.time() - started
 
@@ -109,6 +116,7 @@ def result_to_dict(result, cfg) -> dict:
     """A SessionResult as JSON-safe data, in the shape the server stores."""
     from gaitscreen.reporting.plain import summarise
     from gaitscreen.version import ALGO_VERSION
+    from gaitscreen.walk_zone import public_report as walk_zone_public_report
 
     analysis, extraction, metrics = result.analysis, result.extraction, result.metrics
     info = extraction.info
@@ -158,8 +166,12 @@ def result_to_dict(result, cfg) -> dict:
              "detail": d.detail, "fix": d.fix}
             for d in result.diagnostics.diagnostics
         ],
+        "walk_zone": walk_zone_public_report(getattr(analysis, "walk_zone", {})),
         "events": [
-            {"t": e.t, "kind": e.kind, "side": e.side} for e in analysis.events
+            {"t": e.t, "kind": e.kind, "side": e.side}
+            for e in analysis.events
+            if not (getattr(analysis, "walk_zone", {}) or {}).get("enabled")
+            or any(c.valid and c.t_start <= e.t <= c.t_end for c in getattr(analysis, "cycles", []))
         ],
         "notes": result.all_notes,
     })

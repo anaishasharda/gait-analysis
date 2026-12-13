@@ -171,6 +171,19 @@ speed:
   # Use only the middle portion of a pass (steady state).
   steady_state_trim_frac: 0.15
 
+walk_zone:
+  # When four floor marks are saved, they define the trusted measurement
+  # rectangle. A stride counts only when all three footfalls (same foot,
+  # opposite foot, same foot) land inside it. Very short rectangles may use
+  # the labelled hip-midpoint fallback; those results are kept out of
+  # strict-rule baselines by the measurement hash.
+  enabled: true
+  boundary_rule: auto        # auto | strict | hip_midpoint
+  short_rectangle_m: 2.0
+  depth_margin_m: 0.0
+  extension_stride_m: 0.7    # trigger-only extension at each end
+  body_height_margin_frac: 0.15
+
 features:
   # Stride-time CV is unstable below this many strides; reported as null +
   # low-confidence rather than as a misleadingly precise number.

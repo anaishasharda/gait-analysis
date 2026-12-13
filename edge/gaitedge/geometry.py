@@ -72,7 +72,8 @@ class MotionRegion:
                     sensor_mode: Optional[str] = None,
                     rotate: Optional[int] = None,
                     width: Optional[int] = None,
-                    height: Optional[int] = None) -> "MotionRegion":
+                    height: Optional[int] = None,
+                    check_area: bool = True) -> "MotionRegion":
         try:
             parsed = tuple((float(x), float(y)) for x, y in points)
         except (TypeError, ValueError) as exc:
@@ -89,7 +90,7 @@ class MotionRegion:
         if region._self_intersects():
             raise ValueError("motion region outline crosses itself; click around "
                              "the hallway in order")
-        if not 0.05 <= region.area_frac <= 0.95:
+        if check_area and not 0.05 <= region.area_frac <= 0.95:
             raise ValueError(
                 "motion region must cover between 5% and 95% of the picture")
         return region
@@ -193,6 +194,60 @@ def load_floor(settings: Settings):
     return FloorSetup.load(floor_path(settings))
 
 
+def derived_motion_region(settings: Settings, width: int, height: int):
+    """Trigger polygon derived from the floor rectangle.
+
+    Floor rectangle plus about one stride at each end, expanded upward to
+    body height.  Extensions are trigger-only and never measured.  A manually
+    saved motion region overrides this derived region.
+    """
+    import numpy as np
+
+    floor = load_floor(settings)
+    if floor is None:
+        return None
+    lens = None
+    try:
+        lens = load_lens(settings)
+        if lens is not None:
+            lens.scaled_to(width, height)
+    except Exception:
+        lens = None
+    calibration = floor.calibration_for(width, height, lens=lens)
+    extension = float(settings.get("trigger.extension_stride_m", 0.7))
+    floor_points = np.array([
+        [-extension, 0.0], [floor.length_m + extension, 0.0],
+        [floor.length_m + extension, floor.depth_m], [-extension, floor.depth_m],
+    ], dtype=float)
+    inverse = np.linalg.inv(calibration.homography)
+    homogeneous = np.column_stack([floor_points, np.ones(len(floor_points))]) @ inverse.T
+    pixels = homogeneous[:, :2] / homogeneous[:, 2:3]
+    if lens is not None:
+        pixels = lens.distort_px(pixels, width, height)
+    a, b, c, d = pixels
+    margin = 1.0 + float(settings.get("trigger.body_height_margin_frac", 0.15))
+    near_h = float(floor.body_height_near_frac or 0.90) * height * margin
+    far_h = float(floor.body_height_far_frac or 0.75) * height * margin
+    polygon_px = [a, b, b - [0, near_h], c - [0, far_h], d - [0, far_h], d]
+    points = tuple(
+        (float(min(1.0, max(0.0, x / width))),
+         float(min(1.0, max(0.0, y / height))))
+        for x, y in polygon_px)
+    return MotionRegion.from_points(
+        points, camera_backend=str(settings["camera.backend"]),
+        sensor_mode=str(settings["camera.sensor_mode"]),
+        rotate=int(settings["camera.rotate"]), width=width, height=height,
+        check_area=False)
+
+
+def effective_motion_region(settings: Settings, width: int, height: int):
+    """Manual motion region if saved and valid, otherwise derived region."""
+    region = load_motion_region(settings)
+    if region is not None and not region.view_warning(settings):
+        return region
+    return derived_motion_region(settings, width, height)
+
+
 def for_video(settings: Settings, width: int, height: int) -> tuple[object, object, dict]:
     """``(calibration, lens, report)`` for a recording of this size.
 
@@ -216,6 +271,7 @@ def for_video(settings: Settings, width: int, height: int) -> tuple[object, obje
         lens = None
 
     calibration = None
+    floor = None
     try:
         floor = load_floor(settings)
         if floor is not None:
@@ -242,6 +298,8 @@ def for_video(settings: Settings, width: int, height: int) -> tuple[object, obje
         report["speed_from"] = f"coverage length {float(coverage):g} m (taped line only)"
     if calibration is None:
         notes.append("no floor marks or coverage length: walking speed not measured")
+        floor = None
+    report["_floor_setup"] = floor
     return calibration, lens, report
 
 

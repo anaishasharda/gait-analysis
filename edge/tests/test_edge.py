@@ -595,7 +595,8 @@ def test_calibration_page_saves_checks_and_refuses_bad_marks(settings_factory):
                                                   "depth_m": 1.2})
         assert status == 400 and not geometry.floor_path(s).exists()
         status, reply = send("/calibrate/floor", {"points": FLOOR_MARKS, "length_m": 3,
-                                                  "depth_m": 1.2, "diagonal_m": 3.23})
+                                                  "depth_m": 1.2, "diagonal_m": 3.23,
+                                                  "test_walk_confirmed": True})
         assert status == 200 and reply["ok"], reply
         assert geometry.floor_path(s).exists()
         check = urllib.request.urlopen(base + "/calibrate/check.jpg").read()
@@ -1272,3 +1273,35 @@ def test_health_restart_loop_and_camera_off_after_grace_are_errors(settings_fact
     by_code = {i["code"]: i["severity"] for i in health["issues"]}
     assert by_code["restart_loop"] == "error"
     assert by_code["camera_off"] == "error"
+
+
+def test_blackout_zeroes_written_clip_but_trigger_sees_original(settings_factory):
+    from gaitscreen.calibration.floor import FloorSetup
+
+    from gaitedge import geometry
+    from gaitedge.recorder import blackout_outside_polygon
+    from gaitedge.trigger import MotionTrigger
+
+    s = settings_factory()
+    FloorSetup.from_pixels(FLOOR_MARKS, 1280, 720, length_m=3, depth_m=1.2,
+                           diagonal_m=3.23).save(geometry.floor_path(s))
+    region = geometry.derived_motion_region(s, 1280, 720)
+    assert region is not None and len(region.points) == 6
+
+    frame = np.full((720, 1280, 3), 200, np.uint8)
+    written = blackout_outside_polygon(frame, region.points)
+    assert np.all(frame == 200)                 # trigger/original untouched
+    assert np.all(written[0, 0] == 0)           # outside walking area
+    assert np.any(written == 200)               # inside walking area remains
+
+    trigger = MotionTrigger(s, 60, region_points=region.points)
+    assert trigger.region_points == region.points
+
+
+def test_health_warns_when_blackout_enabled_without_region(settings_factory):
+    from gaitedge.agent import Agent
+
+    agent = Agent(settings_factory())
+    agent._region_points = None
+    health = agent.health_status()
+    assert "blackout_no_region" in {i["code"] for i in health["issues"]}

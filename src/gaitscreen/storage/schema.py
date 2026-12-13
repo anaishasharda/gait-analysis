@@ -24,7 +24,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- different planes measure different things and must never share a
     -- baseline, so this is stored per session rather than assumed.
     view_kind      TEXT,
+    measurement_hash TEXT,
     assistive_device TEXT,                   -- operator-entered, authoritative
 
     -- Core metrics (all nullable; see metrics_unavailable).
@@ -280,6 +281,7 @@ def get_connection(db_path=None, *, create: bool = True):
 _ADDED_COLUMNS = {
     "sessions": {
         "view_kind": "TEXT",
+        "measurement_hash": "TEXT",
         "step_width_norm": "REAL",
         "trunk_lateral_sway_norm": "REAL",
     },
