@@ -265,3 +265,55 @@ def test_step_time_asymmetry_is_symmetric_across_passes(cfg):
     metrics = analyse(extraction, cfg).metrics
     assert metrics.step_time_asymmetry_pct is not None
     assert metrics.step_time_asymmetry_pct < 5.0
+
+
+
+def test_adjacent_segments_with_no_gap_are_merged(cfg):
+    """Segments with no gap between them are one continuous walk."""
+    extraction, _ = build_extraction(
+        cfg, fps=60.0, n_strides=16, stride_time_cv=0.0, in_place=True)
+    midpoint = extraction.series.n_frames // 2
+    extraction.segments = [(0, midpoint), (midpoint, extraction.series.n_frames)]
+    result = analyse(extraction, cfg)
+    assert result.selected_segments == []
+    assert result.discarded_segments == 0
+
+
+def test_segment_groups_split_different_body_proportions(cfg):
+    from gaitscreen.features.session import _segment_groups
+    segments = [(0, 300), (600, 900)]
+    signatures = [
+        {"body": {"torso_to_leg": 0.80, "thigh_to_shank": 1.00,
+                  "upper_arm_to_forearm": 0.90, "head_to_torso": 0.35}},
+        {"body": {"torso_to_leg": 0.65, "thigh_to_shank": 1.25,
+                  "upper_arm_to_forearm": 1.15, "head_to_torso": 0.50}},
+    ]
+    assert _segment_groups(segments, signatures, 60.0, cfg) == [[0], [1]]
+    # Very different bodies stay separate even with a brief gap.
+    assert _segment_groups(
+        [(0, 300), (330, 630)], signatures, 60.0, cfg) == [[0], [1]]
+    # Same body with a brief occlusion gap merges.
+    assert _segment_groups(
+        [(0, 300), (330, 630)], [signatures[0], signatures[0]],
+        60.0, cfg) == [[0, 1]]
+    # Similar bodies after a long gap stay separate.
+    similar = {"body": {"torso_to_leg": 0.81, "thigh_to_shank": 1.01,
+                        "upper_arm_to_forearm": 0.91,
+                        "head_to_torso": 0.36}}
+    assert _segment_groups(
+        [(0, 300), (900, 1200)], [signatures[0], similar],
+        60.0, cfg) == [[0], [1]]
+
+
+def test_second_segment_selected_remaps_pass_index(cfg):
+    """Strides must point at the renumbered pass list, not the old one."""
+    extraction, _ = build_extraction(
+        cfg, fps=60.0, n_strides=16, stride_time_cv=0.0, in_place=True)
+    n = extraction.series.n_frames
+    extraction.segments = [(0, 10), (200, n)]
+    result = analyse(extraction, cfg)
+    assert result.selected_segments == [(200, n)]
+    assert result.discarded_segments == 1
+    assert result.cycles
+    assert all(0 <= cycle.pass_index < len(result.passes)
+               for cycle in result.cycles)

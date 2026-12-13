@@ -3,7 +3,8 @@
 A single score in [0, 1] combining the things that actually determine whether a
 session's numbers can be trusted: how well the gait-critical landmarks were seen,
 how many complete strides were recovered, the frame rate, the pose detection
-rate, and whether an assistive device was in use.
+rate. Assistive-device use is recorded separately: it changes gait, not
+recording quality, and baselines are separated by device type.
 
 Sessions scoring below the configured threshold are marked ``low_confidence``.
 They are still stored and still reported -- hiding a session would hide the fact
@@ -103,22 +104,18 @@ def score_session(
             "the subject may leave the frame or be partly out of view"
         )
 
-    # --- assistive device -------------------------------------------------
+    # --- assistive device: recorded, not scored ---------------------------
     device, source, device_note = device_module.resolve(
         series, cfg, declared_device=declared_device
     )
-    if device is None:
-        components["assistive_device"] = 1.0
-    elif source == "metadata":
-        components["assistive_device"] = 0.0
+    if device and source == "metadata":
         notes.append(
-            f"recorded as using a {device}; this version does not model "
-            "device-assisted gait, so the session is low-confidence by design"
-        )
-    else:
-        # Heuristic suspicion is softer than a declared device: it may lower
-        # confidence but should not condemn the session outright.
-        components["assistive_device"] = 0.5
+            f"recorded as using a {device}; compared only with walks using "
+            "the same device type")
+    elif device:
+        notes.append(
+            f"possible {device} use detected but not confirmed; kept out of "
+            "baselines until staff confirm the device")
         if device_note:
             notes.append(device_note + " (heuristic only -- not confirmed)")
 
@@ -134,6 +131,27 @@ def score_session(
             "this session is excluded from personal baseline calculations"
         )
 
+    min_strides = int(cfg["features.min_cycles_for_session"])
+    n_valid = sum(1 for c in (cycles or []) if c.valid)
+    baseline_eligible = True
+    baseline_reason = None
+    if device == "wheelchair":
+        baseline_eligible = False
+        baseline_reason = "wheelchair use is not gait"
+    elif device and source != "metadata":
+        baseline_eligible = False
+        baseline_reason = f"possible {device} use needs staff confirmation"
+    elif cycles is None and n_passes is not None and n_passes < 2:
+        # Coronal path segments no strides; judge it by usable passes.
+        baseline_eligible = False
+        baseline_reason = f"{n_passes} usable passes; 2 needed"
+    elif cycles is not None and n_valid < min_strides:
+        baseline_eligible = False
+        baseline_reason = f"{n_valid} valid strides; {min_strides} needed"
+    if not baseline_eligible:
+        notes.append(
+            f"reported but not baseline-eligible: {baseline_reason}")
+
     return QualityReport(
         score=float(score),
         low_confidence=bool(low_confidence),
@@ -141,6 +159,8 @@ def score_session(
         notes=notes,
         assistive_device=device,
         assistive_device_source=source,
+        baseline_eligible=baseline_eligible,
+        baseline_ineligible_reason=baseline_reason,
     )
 
 

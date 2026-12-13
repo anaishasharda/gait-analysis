@@ -359,3 +359,117 @@ def test_a_floor_never_raises_a_flag_on_its_own(cfg):
     metrics.lower_bounds["step_length_asymmetry_pct"] = 20.0
     assert not [f for f in absolute.evaluate(metrics, cfg)
                 if f.metric == "step_length_asymmetry_pct"]
+
+
+def test_short_walks_excluded_from_baseline(cfg):
+    frame = _history([1.10, 1.15, 1.12, 1.18, 1.14, 0.30])
+    frame["baseline_eligible"] = [1, 1, 1, 1, 1, 0]
+    frame["n_strides_valid"] = [6, 6, 6, 6, 6, 3]
+    result = baseline_module.compute(frame, "gait_speed_mps", cfg)
+    assert result.n_sessions == 5
+    assert 0.30 not in result.values
+
+
+def test_aided_walk_uses_only_same_device_baseline(cfg):
+    frame = _history([1.10, 1.15, 1.12, 1.18, 1.14, 0.70, 0.72, 0.71, 0.73, 0.70])
+    frame["assistive_device"] = [None] * 5 + ["cane"] * 5
+    frame["assistive_device_source"] = ["metadata"] * 10
+    frame["baseline_eligible"] = [1] * 10
+    frame["n_strides_valid"] = [6] * 10
+    quality = QualityReport(
+        score=0.9, low_confidence=False, assistive_device="cane",
+        assistive_device_source="metadata", baseline_eligible=True)
+    result = engine.evaluate(
+        SessionMetrics(gait_speed_mps=0.71), quality, frame, cfg)
+    assert result.baselines["gait_speed_mps"].n_sessions == 5
+    assert abs(result.baselines["gait_speed_mps"].centre - 0.71) < 0.02
+    assert not [f for f in result.flags if f.trigger == "absolute"]
+
+
+def test_device_change_starts_new_baseline_and_events(cfg):
+    frame = _history([1.10, 1.15, 1.12, 1.18, 1.14])
+    frame["assistive_device"] = [None] * 5
+    frame["assistive_device_source"] = ["metadata"] * 5
+    frame["baseline_eligible"] = [1] * 5
+    frame["n_strides_valid"] = [6] * 5
+    quality = QualityReport(
+        score=0.9, low_confidence=False, assistive_device="walker",
+        assistive_device_source="metadata", baseline_eligible=True)
+    result = engine.evaluate(
+        SessionMetrics(gait_speed_mps=0.70), quality, frame, cfg)
+    assert [f.code for f in result.flags] == ["device_changed"]
+    assert not result.baselines["gait_speed_mps"].available
+
+
+def test_short_walk_triggers_no_absolute_flag(cfg):
+    quality = QualityReport(
+        score=0.9, low_confidence=False, baseline_eligible=False,
+        baseline_ineligible_reason="2 valid strides; 4 needed")
+    result = engine.evaluate(
+        SessionMetrics(gait_speed_mps=0.45), quality, _history([]), cfg)
+    assert result.flags == []
+
+
+def test_device_change_waits_for_an_eligible_walk(cfg):
+    frame = _history([1.10, 1.15, 1.12, 1.18, 1.14])
+    frame["assistive_device"] = [None] * 5
+    frame["assistive_device_source"] = ["metadata"] * 5
+    frame["baseline_eligible"] = [1] * 5
+    frame["n_strides_valid"] = [6] * 5
+    quality = QualityReport(
+        score=0.9, low_confidence=False, assistive_device="walker",
+        assistive_device_source="metadata", baseline_eligible=False,
+        baseline_ineligible_reason="2 valid strides; 4 needed")
+    result = engine.evaluate(
+        SessionMetrics(gait_speed_mps=0.70), quality, frame, cfg)
+    assert not [f for f in result.flags if f.code == "device_changed"]
+
+
+def test_old_suspected_row_is_not_a_declared_device(cfg):
+    # Rows stored before the source column existed carry the heuristic
+    # value "suspected" with no source. It must not read as a device the
+    # resident then stopped using.
+    frame = _history([0.70])
+    frame["assistive_device"] = ["suspected"]
+    frame["assistive_device_source"] = [None]
+    frame["baseline_eligible"] = [1]
+    frame["n_strides_valid"] = [6]
+    result = engine.evaluate(
+        SessionMetrics(gait_speed_mps=1.10), GOOD_QUALITY, frame, cfg)
+    assert not [f for f in result.flags if f.code == "device_changed"]
+
+
+def test_coronal_history_survives_the_stride_gate(cfg):
+    frame = _history([80, 81, 79, 82, 80], metric="cadence_spm")
+    frame["view_kind"] = ["coronal"] * 5
+    frame["baseline_eligible"] = [1] * 5
+    frame["n_strides_valid"] = [0] * 5
+    result = baseline_module.compute(frame, "cadence_spm", cfg)
+    assert result.n_sessions == 5
+
+
+def test_wheelchair_is_quiet_note_not_flag(cfg):
+    quality = QualityReport(
+        score=0.9, low_confidence=False, assistive_device="wheelchair",
+        assistive_device_source="metadata", baseline_eligible=False,
+        baseline_ineligible_reason="wheelchair use is not gait")
+    result = engine.evaluate(
+        SessionMetrics(gait_speed_mps=0.4), quality, _history([]), cfg)
+    assert result.flags == []
+    assert any("Wheelchair" in note for note in result.baseline_notes)
+
+
+def test_possible_device_prompted_once_until_confirmed(cfg):
+    quality = QualityReport(
+        score=0.9, low_confidence=False, assistive_device="suspected",
+        assistive_device_source="heuristic", baseline_eligible=False)
+    first = engine.evaluate(
+        SessionMetrics(gait_speed_mps=0.7), quality, _history([]), cfg)
+    assert [(f.code, f.severity) for f in first.flags] == [
+        ("device_possible", "info")]
+    frame = _history([0.7])
+    frame["assistive_device"] = ["suspected"]
+    frame["assistive_device_source"] = ["heuristic"]
+    second = engine.evaluate(
+        SessionMetrics(gait_speed_mps=0.7), quality, frame, cfg)
+    assert second.flags == []

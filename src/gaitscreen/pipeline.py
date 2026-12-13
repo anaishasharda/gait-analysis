@@ -289,6 +289,8 @@ def analyse_extraction(
                 recording = retry_recording
                 quality.low_confidence = True
                 quality.low_confidence_reason = "visibility_retry"
+                quality.baseline_eligible = False
+                quality.baseline_ineligible_reason = "visibility retry"
                 quality.components["visibility_retry"] = 0.0
                 quality.notes.append(
                     "this walk was recovered at a lower landmark-visibility "
@@ -315,6 +317,8 @@ def analyse_extraction(
         history if history is not None else pd.DataFrame(), cfg,
         view_kind=analysis.view.kind if analysis.view else None,
         measurement_hash=(analysis.walk_zone or {}).get("measurement_hash"),
+        assistive_device=quality.assistive_device,
+        assistive_device_source=quality.assistive_device_source,
     )
 
     return SessionResult(
@@ -346,9 +350,16 @@ def _analyse_once(extraction: Extraction, cfg: Config, *, declared_device=None):
     # attempted. They run before flagging so a hallucinated body can be
     # rejected before any metric is compared with a threshold or baseline.
     recording = diagnose(extraction, analysis, cfg)
+    if (analysis.walk_zone or {}).get("withheld"):
+        quality.baseline_eligible = False
+        quality.baseline_ineligible_reason = (
+            f"only {analysis.walk_zone['included_strides']} strides inside "
+            f"the walk zone; {analysis.walk_zone['min_strides']} needed")
     if (analysis.walk_zone or {}).get("low_confidence"):
         quality.low_confidence = True
         quality.low_confidence_reason = "walk_zone_ankle_fallback"
+        quality.baseline_eligible = False
+        quality.baseline_ineligible_reason = "walk-zone ankle fallback"
         quality.components["walk_zone_ankle_fallback"] = 0.0
         quality.notes.append(
             "more than half of included strides used the ankle fallback for "
@@ -421,6 +432,8 @@ def _reject_no_coherent_person(analysis: SessionAnalysis,
 
     quality.score = 0.0
     quality.low_confidence = True
+    quality.baseline_eligible = False
+    quality.baseline_ineligible_reason = "no coherent walking person"
     quality.components["person_coherence"] = 0.0
     quality.notes.append(
         "no coherent walking person was found, so this recording is excluded "

@@ -58,7 +58,7 @@ def test_poor_visibility_lowers_the_score(cfg):
     assert any("mean visibility" in note for note in report.notes)
 
 
-def test_declared_device_marks_the_session_low_confidence(cfg):
+def test_declared_device_is_recorded_not_scored(cfg):
     raw, _ = synthetic_walk(fps=60.0, n_strides=12)
     series = to_pixels(raw, cfg)
     report = score.score_session(
@@ -67,8 +67,9 @@ def test_declared_device_marks_the_session_low_confidence(cfg):
 
     assert report.assistive_device == "cane"
     assert report.assistive_device_source == "metadata"
-    assert report.components["assistive_device"] == 0.0
-    assert any("does not model" in note for note in report.notes)
+    assert "assistive_device" not in report.components
+    assert report.baseline_eligible
+    assert any("same device type" in note for note in report.notes)
 
 
 def test_declared_none_is_respected(cfg):
@@ -78,7 +79,7 @@ def test_declared_none_is_respected(cfg):
         series, raw, cfg, cycles=_cycles(12, 12), declared_device="none"
     )
     assert report.assistive_device is None
-    assert report.components["assistive_device"] == 1.0
+    assert "assistive_device" not in report.components
 
 
 def test_undetected_frames_lower_the_score(cfg):
@@ -138,9 +139,9 @@ def test_heuristic_only_suspects_never_confirms(cfg):
     assert device == "suspected" and source == "heuristic"
 
     report = score.score_session(series, raw, cfg, cycles=_cycles(12, 12))
-    assert report.components["assistive_device"] == 0.5, (
-        "an unconfirmed suspicion should soften confidence, not condemn the session"
-    )
+    assert "assistive_device" not in report.components
+    assert not report.baseline_eligible
+    assert "confirmation" in report.baseline_ineligible_reason
     assert any("not confirmed" in note for note in report.notes)
 
 
@@ -155,3 +156,38 @@ def test_occluded_far_arm_does_not_produce_a_false_suspicion(cfg):
     assert not observation.asymmetric
     assert not observation.suspected
     assert "cannot be assessed" in observation.note
+
+
+def test_three_stride_walk_reported_but_not_baseline_eligible(cfg):
+    raw, _ = synthetic_walk(fps=60.0, n_strides=12)
+    series = to_pixels(raw, cfg)
+    report = score.score_session(series, raw, cfg, cycles=_cycles(3, 3))
+    assert not report.baseline_eligible
+    assert report.baseline_ineligible_reason == "3 valid strides; 4 needed"
+
+
+def test_four_stride_aided_walk_is_baseline_eligible(cfg):
+    raw, _ = synthetic_walk(fps=60.0, n_strides=12)
+    series = to_pixels(raw, cfg)
+    report = score.score_session(
+        series, raw, cfg, cycles=_cycles(4, 4), declared_device="cane")
+    assert report.baseline_eligible
+
+
+def test_coronal_walk_is_not_failed_by_the_stride_gate(cfg):
+    # The coronal path segments no strides and is scored on passes, so the
+    # 4-stride baseline gate must not silently end coronal baselines.
+    raw, _ = synthetic_walk(fps=60.0, n_strides=12)
+    series = to_pixels(raw, cfg)
+    report = score.score_session(series, raw, cfg, cycles=None, n_passes=2)
+    assert report.baseline_eligible
+
+
+def test_coronal_four_passes_is_baseline_eligible(cfg):
+    raw, _ = synthetic_walk(fps=60.0, n_strides=12)
+    series = to_pixels(raw, cfg)
+    report = score.score_session(series, raw, cfg, cycles=None, n_passes=4)
+    assert report.baseline_eligible
+    report = score.score_session(series, raw, cfg, cycles=None, n_passes=1)
+    assert not report.baseline_eligible
+    assert report.baseline_ineligible_reason == "1 usable passes; 2 needed"

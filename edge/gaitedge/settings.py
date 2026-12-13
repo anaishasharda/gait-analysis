@@ -71,13 +71,11 @@ DEFAULTS: dict[str, Any] = {
                                           # is treated as motion (close
                                           # person or possible camera bump)
         "start_frames": 6,       # consecutive moving frames to start
-        # Stillness before a clip is closed. Long enough to hold a recording
-        # open through a turn at the end of the walkway, when the walker is
-        # out of frame for several seconds: closing there split a four-pass
-        # pilot walk into four clips of 2-4 strides each, too few for
-        # step-to-step timing. The cost is that two people passing within
-        # this time share a clip.
-        "stop_after_s": 8.0,
+        # Stillness before a clip is closed. Five seconds holds a clip
+        # through a brief pause, while a second walker usually gets a
+        # separate clip. Residents normally make one pass, so holding the
+        # clip open longer mainly risks capturing another person.
+        "stop_after_s": 5.0,
         "pre_roll_s": 1.5,       # kept from before motion started
         "min_clip_s": 4.0,       # shorter clips are discarded (passers-by)
         "max_clip_s": 90.0,      # a clip is cut here regardless

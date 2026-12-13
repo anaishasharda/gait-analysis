@@ -126,6 +126,15 @@ def signature_from_result(result, cfg: Config) -> dict:
     """The signature of an analysed :class:`~gaitscreen.pipeline.SessionResult`."""
     view = result.analysis.view or result.extraction.view
     mask = (getattr(result.analysis, "walk_zone", {}) or {}).get("_included_frame_mask")
+    selected = getattr(result.analysis, "selected_segments", None) or []
+    if not selected and getattr(result.analysis, "selected_segment", None):
+        selected = [result.analysis.selected_segment]
+    if selected:
+        import numpy as _np
+        segment_mask = _np.zeros(result.extraction.series.n_frames, dtype=bool)
+        for start, stop in selected:
+            segment_mask[start:stop] = True
+        mask = segment_mask if mask is None else (_np.asarray(mask, dtype=bool) & segment_mask)
     return walk_signature(result.extraction.series, result.analysis.metrics,
                           view.kind if view is not None else None, cfg,
                           frame_mask=mask)

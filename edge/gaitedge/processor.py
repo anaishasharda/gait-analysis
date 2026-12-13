@@ -149,6 +149,11 @@ def result_to_dict(result, cfg) -> dict:
             "strides_valid": n_valid,
             "quality_score": result.quality.score,
             "low_confidence": result.quality.low_confidence,
+            "baseline_eligible": result.quality.baseline_eligible,
+            "baseline_ineligible_reason": result.quality.baseline_ineligible_reason,
+            "assistive_device": result.quality.assistive_device,
+            "assistive_device_source": result.quality.assistive_device_source,
+            "discarded_segments": getattr(result.analysis, "discarded_segments", 0),
         },
         "metrics": {k: v for k, v in _asdict(metrics).items()
                     if k not in ("unavailable", "low_confidence_metrics", "lower_bounds")},

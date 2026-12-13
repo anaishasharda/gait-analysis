@@ -119,7 +119,9 @@ def render_flags(flags) -> None:
     for flag in flags:
         confirmed = " · confirmed across sessions" if flag.confirmed else ""
         body = f"**{flag.severity.upper()}** · {flag.trigger} check{confirmed}\n\n{flag.message}"
-        (st.error if flag.severity == "high" else st.warning)(body)
+        renderer = {"high": st.error, "info": st.info}.get(
+            flag.severity, st.warning)
+        renderer(body)
 
 
 def render_metrics(metrics, *, coronal: bool = False) -> None:

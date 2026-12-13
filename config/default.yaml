@@ -93,6 +93,14 @@ segmentation:
   # strides. Gating on max_stride_time instead would demand 2.5s of
   # unbroken tracking to measure a 0.9s stride.
   min_segment_strides: 2.0
+  # Separated segments may be different people entering during the recorder
+  # cooldown. By default measure only the segment with most valid strides.
+  # Enable only for controlled same-person return-pass testing.
+  combine_separated_segments: false
+  # Brief gaps merge unless body proportions clearly differ. Long gaps
+  # stay separate: another walker is more likely than a return pass.
+  segment_merge_gap_s: 1.5
+  segment_different_distance: 2.0
   peak_prominence_frac: 0.15 # of signal range
   # Toe-off detection. foot_contact measures the end of ground contact from
   # foot speed; zeni infers it from the toe's anterior minimum, which is badly
@@ -203,11 +211,11 @@ quality:
     valid_cycle_count: 0.30
     frame_rate: 0.15
     detection_rate: 0.10
-    assistive_device: 0.10
   target_cycle_count: 10
   # MediaPipe cannot see a cane or walker -- it detects bodies, not objects.
-  # `assistive_device` in session metadata is the authoritative signal; this
-  # arm-swing heuristic is advisory only and may only LOWER confidence.
+  # Device use changes gait, not recording quality, so it is recorded and
+  # used to separate baselines, never scored. Heuristic detection is only
+  # "possible" until staff confirm it.
   assistive_device_heuristic:
     enabled: true
     # Reciprocal arm swing is suppressed and asymmetric when a cane is used.

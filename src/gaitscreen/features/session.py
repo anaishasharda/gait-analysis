@@ -18,6 +18,7 @@ from ..segmentation import cycles as cycles_module
 from ..segmentation import direction as direction_module
 from ..segmentation.events import (EventSet, detect_events,
                                    independent_cadence_spm)
+from ..identity.signature import BODY_TRAITS, walk_signature
 from ..types import (CORE_METRICS, AngleCurves, GaitCycle, GaitEvent,
                      SessionMetrics, WalkPass)
 from ..walk_zone import apply_walk_zone
@@ -44,6 +45,9 @@ class SessionAnalysis:
     view: "ViewClassification | None" = None
     event_agreement_ms: float | None = None
     walk_zone: dict = field(default_factory=dict)
+    selected_segment: tuple[int, int] | None = None
+    selected_segments: list[tuple[int, int]] = field(default_factory=list)
+    discarded_segments: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -93,6 +97,52 @@ def _analyse_coronal(extraction, cfg: Config, view: ViewClassification,
         metrics=metrics, angles=AngleCurves(percent=np.linspace(0, 100, 101)),
         direction_method="coronal", view=view, notes=notes,
     )
+
+
+_SEGMENT_TRAIT_SPREAD = {
+    "torso_to_leg": 0.03, "thigh_to_shank": 0.05,
+    "upper_arm_to_forearm": 0.06, "head_to_torso": 0.04,
+    "shoulder_to_hip_width": 0.06,
+}
+
+
+def _signature_distance(first: dict, second: dict) -> tuple[float, int] | None:
+    terms = []
+    for trait in BODY_TRAITS:
+        a = (first.get("body") or {}).get(trait)
+        b = (second.get("body") or {}).get(trait)
+        if a is not None and b is not None:
+            terms.append(((a - b) / _SEGMENT_TRAIT_SPREAD[trait]) ** 2)
+    if len(terms) < 2:
+        return None
+    return float(np.sqrt(np.mean(terms))), len(terms)
+
+
+def _segment_groups(segments, signatures, fps, cfg):
+    """Group separated segments that plausibly belong to same person."""
+    merge_gap = float(cfg.get("segmentation.segment_merge_gap_s", 1.5))
+    different_distance = float(cfg.get(
+        "segmentation.segment_different_distance", 2.0))
+    groups: list[list[int]] = []
+    for index, segment in enumerate(segments):
+        placed = False
+        for group in groups:
+            for other in group:
+                gap_s = abs(segment[0] - segments[other][1]) / fps if fps else 0
+                measured = _signature_distance(
+                    signatures[index], signatures[other])
+                clearly_different = (
+                    measured is not None and measured[1] >= 3
+                    and measured[0] > different_distance)
+                if gap_s <= merge_gap and not clearly_different:
+                    group.append(index)
+                    placed = True
+                    break
+            if placed:
+                break
+        if not placed:
+            groups.append([index])
+    return groups
 
 
 def analyse(extraction, cfg: Config) -> SessionAnalysis:
@@ -155,6 +205,69 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
             notes.append(event_set.note)
 
     all_cycles.sort(key=lambda c: c.t_start)
+    selected_segment = None
+    selected_segments: list[tuple[int, int]] = []
+    discarded_segments = 0
+    if len(extraction.segments) > 1 and not bool(cfg.get(
+            "segmentation.combine_separated_segments", False)):
+        def segment_index_for_pass(walk_pass):
+            for index, segment in enumerate(extraction.segments):
+                if walk_pass.start_frame < segment[1] and \
+                        walk_pass.end_frame > segment[0]:
+                    return index
+            return None
+
+        signatures = []
+        for start_frame, stop_frame in extraction.segments:
+            mask = np.zeros(series.n_frames, dtype=bool)
+            mask[start_frame:stop_frame] = True
+            signatures.append(walk_signature(
+                series, None, view.kind if view else None, cfg,
+                frame_mask=mask))
+        groups = _segment_groups(
+            extraction.segments, signatures, series.fps, cfg)
+        if len(groups) > 1:
+            valid_by_segment = [0] * len(extraction.segments)
+            for cycle in all_cycles:
+                if cycle.valid and 0 <= cycle.pass_index < len(passes):
+                    segment_index = segment_index_for_pass(
+                        passes[cycle.pass_index])
+                    if segment_index is not None:
+                        valid_by_segment[segment_index] += 1
+            selected_group = max(
+                groups,
+                key=lambda group: (
+                    sum(valid_by_segment[i] for i in group),
+                    sum(extraction.segments[i][1] - extraction.segments[i][0]
+                        for i in group)))
+            selected_segments = [
+                extraction.segments[i] for i in selected_group]
+            selected_segment = selected_segments[0]
+            discarded_segments = (
+                len(extraction.segments) - len(selected_segments))
+            keep_passes = {
+                index for index, walk_pass in enumerate(passes)
+                if segment_index_for_pass(walk_pass) in selected_group
+            }
+            remap = {old: new for new, old in enumerate(sorted(keep_passes))}
+            passes = [passes[old] for old in sorted(keep_passes)]
+            kept_cycles = []
+            for cycle in all_cycles:
+                if cycle.pass_index in remap:
+                    cycle.pass_index = remap[cycle.pass_index]
+                    kept_cycles.append(cycle)
+            all_cycles = kept_cycles
+            all_events = [
+                event for event in all_events
+                if any(start <= event.frame < stop
+                       for start, stop in selected_segments)]
+            notes.append(
+                "this clip contained walking segments separated by a "
+                "long gap or different body proportions, which may be "
+                "different people "
+                "entering during the recorder cooldown; only the matching "
+                "segment group with the most valid strides was measured and "
+                f"{discarded_segments} other segment(s) were discarded")
     walk_zone = apply_walk_zone(series, all_events, all_cycles, extraction, cfg)
     if walk_zone.get("enabled"):
         if walk_zone.get("summary"):
@@ -215,6 +328,9 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
         camera_side=camera_side,
         event_agreement_ms=float(np.mean(agreements)) if agreements else None,
         walk_zone=walk_zone,
+        selected_segment=selected_segment,
+        selected_segments=selected_segments,
+        discarded_segments=discarded_segments,
         notes=notes,
     )
 
@@ -393,10 +509,11 @@ def _fill_spatial(
     measures = spatiotemporal.step_measures(series, events, cycles, passes)
     result = asymmetry_module.compute(measures, camera_side=camera_side)
 
-    if result.step_length_pct is None:
-        metrics.mark_unavailable(
-            "step_length_asymmetry_pct", result.unavailable_reason or ""
-        )
+    if result.step_length_pct is None or min(result.n_steps.values(), default=0) < 2:
+        reason = result.unavailable_reason or (
+            "asymmetry needs at least 2 steps per side")
+        metrics.mark_unavailable("step_length_asymmetry_pct", reason)
+        metrics.mark_unavailable("step_time_asymmetry_pct", reason)
     else:
         metrics.step_length_asymmetry_pct = result.step_length_pct
         metrics.step_time_asymmetry_pct = result.step_time_pct

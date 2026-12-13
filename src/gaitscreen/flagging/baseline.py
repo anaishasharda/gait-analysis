@@ -65,6 +65,16 @@ def compute(
     frame = history
     if bool(section["exclude_low_confidence"]) and "low_confidence" in frame:
         frame = frame[frame["low_confidence"] == 0]
+    if "baseline_eligible" in frame:
+        frame = frame[frame["baseline_eligible"].fillna(1) != 0]
+    if "n_strides_valid" in frame:
+        min_strides = int(cfg["features.min_cycles_for_session"])
+        enough = frame["n_strides_valid"].fillna(0) >= min_strides
+        if "view_kind" in frame:
+            # Coronal walks segment no strides, so their stride count is
+            # always 0. They keep their own view-separated baseline.
+            enough = enough | (frame["view_kind"] == "coronal")
+        frame = frame[enough]
 
     frame = frame.dropna(subset=[metric])
     if frame.empty:

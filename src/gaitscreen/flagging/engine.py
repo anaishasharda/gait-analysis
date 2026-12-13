@@ -58,6 +58,32 @@ def _same_view(history: pd.DataFrame, view_kind: str | None) -> pd.DataFrame:
     return history[recorded == view_kind]
 
 
+def _device_key(device, source):
+    if device == "wheelchair":
+        return "wheelchair"
+    # Rows stored before assistive_device_source existed carry the heuristic
+    # value "suspected" with no source. That was never a declared device.
+    if device == "suspected" or (device and source != "metadata"):
+        return "possible"
+    return device or "none"
+
+
+def _same_device(history: pd.DataFrame, device, source) -> pd.DataFrame:
+    """Keep only prior walks with same declared device type."""
+    if history.empty:
+        return history
+    current = _device_key(device, source)
+    if "assistive_device" not in history:
+        return history if current == "none" else history.iloc[0:0]
+    devices = history["assistive_device"].fillna("none")
+    sources = (history["assistive_device_source"].fillna("metadata")
+               if "assistive_device_source" in history
+               else pd.Series(["metadata"] * len(history), index=history.index))
+    keys = [_device_key(d if d != "none" else None, src)
+            for d, src in zip(devices, sources)]
+    return history[pd.Series(keys, index=history.index) == current]
+
+
 def evaluate(
     metrics: SessionMetrics,
     quality: QualityReport,
@@ -66,6 +92,8 @@ def evaluate(
     *,
     view_kind: str | None = None,
     measurement_hash: str | None = None,
+    assistive_device: str | None = None,
+    assistive_device_source: str | None = None,
 ) -> FlagResult:
     """Run every flagging rule for one session.
 
@@ -81,12 +109,75 @@ def evaluate(
     decline.
     """
     result = FlagResult()
+    if assistive_device is None:
+        assistive_device = quality.assistive_device
+        assistive_device_source = quality.assistive_device_source
+    device_key = _device_key(assistive_device, assistive_device_source)
+    # Device change is a finding. Compare with latest baseline-eligible
+    # declared-device walk before filtering history to current device.
+    # Only a baseline-eligible walk starts a new device baseline, so only it
+    # reports the change. A short walker walk reporting it, then the next
+    # short walker walk reporting it again, would repeat the same event
+    # until an eligible walk finally lands.
+    if quality.baseline_eligible and device_key not in ("possible", "wheelchair") and not history.empty:
+        prior = history
+        if "baseline_eligible" in prior:
+            prior = prior[prior["baseline_eligible"].fillna(1) != 0]
+        if "session_date" in prior and not prior.empty:
+            prior = prior.sort_values("session_date")
+        prior_keys = []
+        if "assistive_device" in prior:
+            sources = (prior["assistive_device_source"].fillna("metadata")
+                       if "assistive_device_source" in prior
+                       else ["metadata"] * len(prior))
+            prior_keys = [
+                _device_key(d if str(d) != "nan" and d != "none" else None, src)
+                for d, src in zip(prior["assistive_device"].fillna("none"), sources)]
+            prior_keys = [k for k in prior_keys if k not in ("possible", "wheelchair")]
+        elif not prior.empty:
+            prior_keys = ["none"]
+        if prior_keys and prior_keys[-1] != device_key:
+            result.flags.append(Flag(
+                code="device_changed", metric="assistive_device",
+                severity="moderate", trigger="device",
+                message=(f"Device changed: {prior_keys[-1]} to {device_key}. "
+                         "A new baseline starts for walks with this device."),
+                detail={"from": prior_keys[-1], "to": device_key}))
+    possible_already_prompted = False
+    if device_key == "possible" and not history.empty and "assistive_device" in history:
+        prior = history.sort_values("session_date") if "session_date" in history else history
+        sources = (prior["assistive_device_source"].fillna("metadata")
+                   if "assistive_device_source" in prior
+                   else ["metadata"] * len(prior))
+        for device_value, source_value in zip(
+                prior["assistive_device"].fillna("none"), sources):
+            key = _device_key(
+                device_value if device_value != "none" else None, source_value)
+            if key == "possible":
+                possible_already_prompted = True
+            elif source_value == "metadata":
+                possible_already_prompted = False
+    history = _same_device(history, assistive_device, assistive_device_source)
     history = _same_view(history, view_kind)
     if measurement_hash and not history.empty and "measurement_hash" in history:
         history = history[history["measurement_hash"] == measurement_hash]
-    result.flags.extend(absolute_module.evaluate(metrics, cfg))
+    # A short walk is reported but never triggers a flag: 2-3 strides give
+    # too noisy a speed for an absolute threshold to mean anything.
+    if device_key == "none" and quality.baseline_eligible:
+        result.flags.extend(absolute_module.evaluate(metrics, cfg))
+    elif device_key == "possible" and not possible_already_prompted:
+        result.flags.append(Flag(
+            code="device_possible", metric="assistive_device",
+            severity="info", trigger="device",
+            message=("Possible walking-aid use was detected but not confirmed. "
+                     "This walk is kept out of baselines until staff confirm it."),
+            detail={"device": assistive_device}))
+    elif device_key == "wheelchair":
+        result.baseline_notes.append(
+            "Wheelchair use is not gait; walk reported but not measured "
+            "for baseline.")
 
-    for metric in CORE_METRICS:
+    for metric in CORE_METRICS if quality.baseline_eligible else []:
         base = baseline_module.compute(history, metric, cfg)
         result.baselines[metric] = base
         value = metrics.value(metric)
@@ -144,6 +235,6 @@ def evaluate(
     if unavailable_baselines:
         result.baseline_notes.append(sorted(set(unavailable_baselines))[0])
 
-    order = {"high": 0, "moderate": 1}
+    order = {"high": 0, "moderate": 1, "info": 2}
     result.flags.sort(key=lambda f: (order.get(f.severity, 2), f.trigger, f.metric))
     return result

@@ -16,7 +16,7 @@ camera:
 
 trigger:
   mode: motion                # motion | manual | continuous
-  stop_after_s: 8.0           # hold the clip open through a turn out of frame
+  stop_after_s: 5.0           # brief pause stays in clip; second walker usually separate
   min_clip_s: 4.0
   max_clip_s: 90.0
   extension_stride_m: 0.7    # trigger-only extension beyond floor rectangle

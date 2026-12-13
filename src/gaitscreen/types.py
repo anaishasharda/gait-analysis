@@ -306,6 +306,8 @@ class QualityReport:
     assistive_device: Optional[str] = None
     assistive_device_source: Optional[str] = None  # "metadata" | "heuristic"
     low_confidence_reason: Optional[str] = None
+    baseline_eligible: bool = True
+    baseline_ineligible_reason: Optional[str] = None
 
 
 # --------------------------------------------------------------------------
@@ -366,7 +368,7 @@ class Flag:
 
     code: str
     metric: str
-    severity: Literal["moderate", "high"]
+    severity: Literal["info", "moderate", "high"]
     trigger: Literal["absolute", "trend", "quality"]
     message: str
     detail: dict[str, float | str | None] = field(default_factory=dict)
