@@ -601,7 +601,112 @@ def _check_walk_length(extraction, analysis, series, raw, leg_px, cfg, out):
     )
 
 
-def _person_coherence_measurements(series, raw, leg_px, active=None):
+def _longest_detected_run_s(detected, fps, max_gap_s=0.10, observed=None):
+    """Longest pose track, without punishing camera-dropped frames.
+
+    ``observed`` marks rows where the camera actually delivered a picture.
+    Camera-gap rows say nothing about the person, so they do not break a
+    track. Brief pose misses on delivered frames are tolerated up to
+    ``max_gap_s``, matching the gaps analysis interpolates across; a longer
+    delivered-frame miss is real evidence and breaks the track.
+
+    Older archives may not carry ``observed``. For those, bridge brief gaps
+    only when at least half the span was detected, and never return less
+    than the old strict consecutive-frame run.
+    """
+    if detected is None or not fps:
+        return float("nan")
+    detected = np.asarray(detected, dtype=bool)
+    if observed is not None:
+        observed = np.asarray(observed, dtype=bool)
+        if len(observed) == len(detected):
+            max_gap = max(0, int(round(max_gap_s * fps)))
+            longest = 0.0
+            strict_longest = 0
+            strict_run = 0
+            start = None
+            last_found = None
+            found_count = 0
+            delivered_count = 0
+            miss_run = 0
+
+            def finish_observed():
+                nonlocal longest
+                if start is None or last_found is None:
+                    return
+                if delivered_count and found_count / delivered_count >= 0.5:
+                    longest = max(
+                        longest, (last_found - start + 1) / fps)
+
+            for index, (found, delivered) in enumerate(
+                    zip(detected, observed)):
+                if not delivered:
+                    continue
+                strict_run = strict_run + 1 if found else 0
+                strict_longest = max(strict_longest, strict_run)
+                if found:
+                    if start is None:
+                        start = index
+                        found_count = 0
+                        delivered_count = 0
+                    last_found = index
+                    found_count += 1
+                    delivered_count += 1
+                    miss_run = 0
+                elif start is not None:
+                    delivered_count += 1
+                    miss_run += 1
+                    if miss_run > max_gap:
+                        finish_observed()
+                        start = None
+                        last_found = None
+                        found_count = 0
+                        delivered_count = 0
+                        miss_run = 0
+            finish_observed()
+            return max(longest, strict_longest / fps)
+
+    max_gap = max(0, int(round(max_gap_s * fps)))
+    longest = 0.0
+    strict_longest = 0
+    strict_run = 0
+    start = None
+    last_found = None
+    found_count = 0
+    gap = 0
+
+    def finish():
+        nonlocal longest
+        if start is None or last_found is None:
+            return
+        span = last_found - start + 1
+        if span and found_count / span >= 0.5:
+            longest = max(longest, span / fps)
+
+    for index, found in enumerate(detected):
+        strict_run = strict_run + 1 if found else 0
+        strict_longest = max(strict_longest, strict_run)
+        if found:
+            if start is None:
+                start = index
+                found_count = 0
+            last_found = index
+            found_count += 1
+            gap = 0
+        elif start is not None:
+            gap += 1
+            if gap > max_gap:
+                finish()
+                start = None
+                last_found = None
+                found_count = 0
+                gap = 0
+    finish()
+    return max(longest, strict_longest / fps)
+
+
+def _person_coherence_measurements(series, raw, leg_px, active=None,
+                                   max_detected_gap_s=0.10):
     """Anatomy and motion evidence, independent of how clean the clip looks.
 
     The pose model can return a body-shaped answer for furniture.  Ordering
@@ -674,13 +779,9 @@ def _person_coherence_measurements(series, raw, leg_px, active=None):
         finite_percentile(ankle_sep[body_valid], 75)
         - finite_percentile(ankle_sep[body_valid], 25))
 
-    longest_run = 0
-    current_run = 0
-    detected = getattr(raw, "detected", None)
-    if detected is not None:
-        for found in detected:
-            current_run = current_run + 1 if found else 0
-            longest_run = max(longest_run, current_run)
+    longest_detected_s = _longest_detected_run_s(
+        getattr(raw, "detected", None), series.fps, max_detected_gap_s,
+        observed=getattr(raw, "observed", None))
     hip_x = hip[np.isfinite(hip[:, 0]), 0]
 
     return {
@@ -702,8 +803,7 @@ def _person_coherence_measurements(series, raw, leg_px, active=None):
         "person_hip_travel_leg_lengths": (
             _safe_div(float(np.ptp(hip_x)), leg_median)
             if hip_x.size else float("nan")),
-        "person_longest_detected_s": (
-            longest_run / series.fps if series.fps else float("nan")),
+        "person_longest_detected_s": longest_detected_s,
     }
 
 
@@ -721,7 +821,10 @@ def _check_coherent_person(extraction, analysis, series, raw, leg_px, cfg, out):
     seated person or a partly cropped body, needs several independent
     recording, anatomy and motion failures before it is rejected.
     """
-    out.update(_person_coherence_measurements(series, raw, leg_px, out.get("_active_mask")))
+    out.update(_person_coherence_measurements(
+        series, raw, leg_px, out.get("_active_mask"),
+        max_detected_gap_s=float(cfg.get(
+            "person_gate.max_detected_gap_s", 0.10))))
     detection_rate = float(out.get(
         "detection_rate", getattr(raw, "detection_rate", 0.0)))
     fully_visible = float(out.get("fully_visible_frac", 0.0))

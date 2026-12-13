@@ -12,7 +12,8 @@ from gaitscreen.features.session import analyse
 from gaitscreen.io.video import CameraMotion
 from gaitscreen.pose.schema import PL, SIDE_LANDMARKS
 from gaitscreen.pipeline import analyse_extraction
-from gaitscreen.quality.diagnostics import _check_coherent_person, diagnose
+from gaitscreen.quality.diagnostics import (
+    _check_coherent_person, _longest_detected_run_s, diagnose)
 from gaitscreen.reporting.plain import summarise
 from gaitscreen.types import CORE_METRICS
 from fixtures.extraction import build_extraction
@@ -487,3 +488,53 @@ def test_empty_tail_does_not_dilute_detection_rate(cfg):
     assert report.measurements["clip_detection_rate"] < 0.5
     assert report.measurements["detection_rate"] > 0.95
     assert not report.no_coherent_person
+
+
+def test_longest_detected_run_tolerates_dropped_frames():
+    """Dropping every third frame must not reset a real pose track."""
+    detected = np.ones(180, dtype=bool)
+    detected[2::3] = False
+    assert _longest_detected_run_s(detected, fps=30.0) > 5.9
+
+
+def test_longest_detected_run_rejects_sparse_detections():
+    """Isolated detections cannot bridge into a fake long track."""
+    detected = np.zeros(180, dtype=bool)
+    detected[::4] = True
+    assert _longest_detected_run_s(detected, fps=30.0) < 0.1
+
+
+def test_longest_detected_run_dense_then_sparse_not_worse_than_strict():
+    """A solid first second still counts if tracking later becomes sparse."""
+    detected = np.zeros(180, dtype=bool)
+    detected[:31] = True
+    detected[31::3] = True
+    assert _longest_detected_run_s(detected, fps=30.0) >= 1.0
+
+
+def test_longest_detected_run_camera_gaps_do_not_break_track():
+    """Camera-dropped rows are not pose misses."""
+    detected = np.ones(180, dtype=bool)
+    observed = np.ones(180, dtype=bool)
+    observed[2::3] = False
+    detected[~observed] = False
+    assert _longest_detected_run_s(
+        detected, fps=30.0, observed=observed) > 5.9
+
+
+def test_longest_detected_run_long_pose_miss_breaks_track():
+    """A long missed-pose stretch on delivered frames is real evidence."""
+    detected = np.ones(180, dtype=bool)
+    observed = np.ones(180, dtype=bool)
+    detected[90:105] = False
+    assert _longest_detected_run_s(
+        detected, fps=30.0, observed=observed) == pytest.approx(3.0)
+
+
+def test_longest_detected_run_tolerates_single_frame_blinks():
+    """Ordinary MediaPipe blinks must not reject a real walk."""
+    detected = np.ones(360, dtype=bool)
+    observed = np.ones(360, dtype=bool)
+    detected[25::25] = False
+    assert _longest_detected_run_s(
+        detected, fps=60.0, observed=observed) > 5.0

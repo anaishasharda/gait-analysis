@@ -301,6 +301,8 @@ diagnostics:
     motion_min_size_change: 0.10
     min_cycles_for_motion_checks: 4
     min_longest_detected_s_for_cycles: 0.80
+    # Brief camera drops do not break a pose track; sparse detections still do.
+    max_detected_gap_s: 0.10
     max_event_disagreement_frac: 0.40
 
 flagging:
