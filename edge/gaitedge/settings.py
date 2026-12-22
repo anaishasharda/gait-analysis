@@ -153,6 +153,24 @@ DEFAULTS: dict[str, Any] = {
         "no_motion_alert_s": None,
         "disk_free_min_gb": 2.0,
     },
+    # Firebase (records, status, remote commands) and Cloudinary (replay
+    # videos), for the remote dashboard in dashboard/. See cloud.py.
+    "cloud": {
+        "enabled": False,
+        # Firebase console > Project settings > Service accounts > Generate
+        # new private key. Keep it readable only by root and gaitedge.
+        "service_account_file": "/etc/gaitedge/firebase-service-account.json",
+        "firebase_project_id": None,   # default: the one in the key file
+        "upload_video": True,          # the annotated replay, to Cloudinary
+        "status_s": 60,                # how often the dashboard's status updates
+        "poll_s": 15,                  # how often dashboard actions are checked
+        "cloudinary": {
+            "cloud_name": None,
+            "api_key": None,
+            "api_secret": None,        # a secret: keep this file root:gaitedge 640
+            "folder": "gaitedge",
+        },
+    },
     "analysis_overrides": {},
 }
 
@@ -283,6 +301,23 @@ def _validate(data: dict) -> None:
                 problems.append("health.no_motion_alert_s must be positive or empty")
         except (TypeError, ValueError):
             problems.append("health.no_motion_alert_s must be a number or empty")
+    cloud = data.get("cloud") or {}
+    if cloud.get("enabled"):
+        if not cloud.get("service_account_file"):
+            problems.append("cloud.service_account_file is required when cloud is enabled")
+        cloudinary = cloud.get("cloudinary") or {}
+        if cloud.get("upload_video", True):
+            missing = [k for k in ("cloud_name", "api_key", "api_secret")
+                       if not cloudinary.get(k)]
+            if missing:
+                problems.append("cloud.cloudinary needs " + ", ".join(missing)
+                                + " (or set cloud.upload_video: false)")
+        for key in ("status_s", "poll_s"):
+            try:
+                if float(cloud.get(key)) < 5:
+                    problems.append(f"cloud.{key} must be at least 5 seconds")
+            except (TypeError, ValueError):
+                problems.append(f"cloud.{key} must be a number")
     if problems:
         raise ValueError("invalid gaitedge settings: " + "; ".join(problems))
 

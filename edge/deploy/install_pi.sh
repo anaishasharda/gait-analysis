@@ -61,6 +61,11 @@ mkdir -p "$CONF" "$STATE"
 chown -R gaitedge:gaitedge "$STATE"
 chmod 750 "$STATE"
 chmod 640 "$CONF/edge.yaml"; chgrp gaitedge "$CONF/edge.yaml"
+# The Firebase key for the cloud dashboard, if one has been put in place.
+if [[ -f "$CONF/firebase-service-account.json" ]]; then
+  chown root:gaitedge "$CONF/firebase-service-account.json"
+  chmod 640 "$CONF/firebase-service-account.json"
+fi
 
 echo "== service"
 cp "$PREFIX/edge/deploy/gaitedge.service" /etc/systemd/system/gaitedge.service

@@ -186,6 +186,32 @@ when, and each walk's result with its annotated replay playing in place.
 * Faces are shown only on the device itself or through a tunnel, like the
   replay. With `processing.identity: walk` or `off` new walks add no faces.
 
+## Remote dashboard (Firebase and Cloudinary)
+
+With `cloud.enabled`, each analysed walk is sent to Firestore, with its
+annotated replay going to Cloudinary. The device also writes its status every
+minute and runs actions requested from the dashboard in `dashboard/`:
+
+- pause or resume recording;
+- restart the service;
+- fetch recent logs;
+- retry uploads;
+- send older walks;
+- delete a walk;
+- clear all walks.
+
+Raw clips, face data and body-proportion signatures stay on the device.
+Setup, including the Firebase key and the security rules, is described in
+`dashboard/README.md`. To test the settings, run
+`sudo -u gaitedge /opt/gaitedge/venv/bin/python -m gaitedge --config /etc/gaitedge/edge.yaml cloud-check`.
+
+On the walks page (`/walks`), each walk has a **Delete** button, and the list
+has **Clear all walks** and **Pause recording** buttons. These, like
+calibration, work only from the device itself. With cloud sync on, deleting
+a walk also deletes the cloud copy. If the device is offline, the cloud
+deletion is queued in `cloud_deletions.json` and carried out once it
+reconnects.
+
 ## Health checks, heartbeat and remote access
 
 The device reports health in three places: the live view health pill,

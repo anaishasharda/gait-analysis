@@ -79,3 +79,18 @@ health:
   max_analysis_attempts: 3    # then quarantine the job in failed
   no_motion_alert_s: 86400    # warn if no motion for a day; set per site or leave empty
   disk_free_min_gb: 2         # warn below this much free space
+
+# Remote dashboard (dashboard/ in the repository): Firebase for records,
+# status and remote actions; Cloudinary for the annotated replay videos.
+# Setup steps: dashboard/README.md. Test with `gaitedge cloud-check`.
+cloud:
+  enabled: false
+  service_account_file: /etc/gaitedge/firebase-service-account.json
+  upload_video: true          # annotated replay (outside the walking area blacked out)
+  status_s: 60                # dashboard status refresh
+  poll_s: 15                  # how often dashboard actions are picked up
+  cloudinary:
+    cloud_name: null
+    api_key: null
+    api_secret: null          # secret: this file stays root:gaitedge, mode 640
+    folder: gaitedge

@@ -17,6 +17,9 @@ pyyaml>=6.0
 av>=12
 # Uploads to the server.
 requests>=2.31
+# Cloud sync (cloud.enabled): turns the Firebase service-account key into
+# access tokens. Firestore and Cloudinary themselves are called over HTTPS.
+google-auth>=2.29
 
 # picamera2 is NOT installed from here: on Raspberry Pi OS it comes from apt
 # (python3-picamera2), and the virtual environment is created with

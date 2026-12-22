@@ -13,6 +13,9 @@ Three threads with a strict priority between them:
    the service. The worker also holds off while a walk is being recorded.
 3. **Uploader**. Sends finished walks, retries with backoff, prunes old files,
    and posts a heartbeat.
+4. **Cloud** (only with ``cloud.enabled``). Writes status for the remote
+   dashboard, runs the actions it asks for (see remote.py), and carries out
+   queued cloud deletions.
 
 A device with no server configured still works: walks are analysed and kept
 on the device, ready to be collected or uploaded once a server exists.
@@ -40,6 +43,8 @@ from .settings import Settings
 from .spool import Job, Spool
 from .trigger import make_trigger
 from .uploader import UploadError, Uploader, next_retry_delay
+from .cloud import CloudError
+from .remote import CommandRunner, shared_log_buffer
 
 log = logging.getLogger("gaitedge")
 
@@ -51,6 +56,23 @@ class Agent:
         self.settings = settings
         self.spool = Spool(settings.root / "spool")
         self.uploader = Uploader(settings)
+        #: Held while a job is moved, uploaded or deleted, so a deletion never
+        #: races an upload or the worker picking the same job.
+        self._job_lock = threading.Lock()
+        self.log_buffer = shared_log_buffer()
+        self._control = self._load_control()
+        self._restart_reason: Optional[str] = None
+        self._last_status_push = 0.0
+        self.cloud = None
+        self._cloud_setup_error: Optional[str] = None
+        if settings["cloud.enabled"]:
+            try:
+                from .cloud import CloudSync
+
+                self.cloud = CloudSync(settings)
+            except Exception as exc:  # noqa: BLE001 - recording must still work
+                self._cloud_setup_error = f"{type(exc).__name__}: {exc}"
+                log.error("cloud sync not started: %s", self._cloud_setup_error)
         self.stop = threading.Event()
         self.recording = threading.Event()
         self.clips = 0
@@ -117,6 +139,9 @@ class Agent:
         workers = [threading.Thread(target=self._worker_loop, name="worker", daemon=True),
                    threading.Thread(target=self._upload_loop, name="uploader", daemon=True),
                    threading.Thread(target=self._watchdog_loop, name="watchdog", daemon=True)]
+        if self.cloud is not None:
+            workers.append(threading.Thread(target=self._cloud_loop, name="cloud",
+                                            daemon=True))
         for t in workers:
             t.start()
         try:
@@ -135,6 +160,11 @@ class Agent:
             if self._preview is not None:
                 self._preview.close()
             self._write_status("stopped")
+        if self._restart_reason:
+            # systemd (Restart=always) starts the service again; a non-zero
+            # exit makes that explicit in the journal.
+            log.warning("exiting for restart: %s", self._restart_reason)
+            return 75
         return 0
 
     def _start_preview(self) -> None:
@@ -148,6 +178,7 @@ class Agent:
         walks_get, walks_prefix = walks_page.routes(self)
         people_get, people_prefix = people_page.routes(self)
         get_routes.update(walks_get)
+        post_routes.update(walks_page.post_routes(self))
         get_routes.update(people_get)
         walks_prefix.update(people_prefix)
         try:
@@ -196,6 +227,10 @@ class Agent:
             now, detail = "camera off", "the camera is not running"
         elif self.lens_session is not None:
             now, detail = "paused", "lens calibration in progress"
+        elif self.recording_paused:
+            by = self._control.get("paused_by") or "staff"
+            now, detail = "paused", (f"recording paused from the {by}; queued walks "
+                                     "are still analysed")
         elif mode == "manual":
             now, detail = "off", ("manual mode: nothing is recorded automatically; "
                                   "queued walks are still analysed")
@@ -208,6 +243,7 @@ class Agent:
             now, detail = "watching", "waiting for someone to walk through"
         return {
             "mode": mode, "enabled": mode != "manual", "now": now, "detail": detail,
+            "paused": self.recording_paused,
             "recording_s": round(recording_s, 1) if recording_s is not None else None,
             "job": self._status.get("job") if recording_s is not None else None,
             "motion": self._motion,
@@ -235,7 +271,7 @@ class Agent:
         """Wait until nothing is waiting to be processed or sent."""
         log.info("camera finished; completing queued work")
         deadline = time.time() + timeout_s
-        waiting = ("pending", "processing") + (("upload",) if self.uploader.configured else ())
+        waiting = ("pending", "processing") + (("upload",) if self.delivers else ())
         while not self.stop.is_set() and time.time() < deadline:
             counts = self.spool.counts()
             if not any(counts[s] for s in waiting) and not self.recording.is_set():
@@ -332,7 +368,12 @@ class Agent:
                         draw=(lambda img, scale, pts=region_points:
                               _draw_motion_region(img, scale, pts))
                         if region_points else None)
+                if self.recording_paused and writer is not None:
+                    self._close_clip(job, writer, "recording paused")
+                    writer, job = None, None
                 if event.kind == "start":
+                    if self.recording_paused:
+                        continue
                     if self.spool.full(float(s["storage.max_disk_gb"])):
                         if not self._paused_for_disk:
                             log.error("disk allowance full of undelivered walks; "
@@ -449,12 +490,14 @@ class Agent:
 
     def _handle(self, job: Job) -> None:
         mode = self.processing_mode()
-        if mode == "remote":
-            job.data["processed_on"] = "server"
-            self.spool.move(job, "upload", "queued for server analysis")
-            return
-
-        self.spool.move(job, "processing", "analysis started")
+        with self._job_lock:
+            if not job.dir.is_dir():
+                return              # deleted while it waited
+            if mode == "remote":
+                job.data["processed_on"] = "server"
+                self.spool.move(job, "upload", "queued for server analysis")
+                return
+            self.spool.move(job, "processing", "analysis started")
         started = time.time()
         ok = self._analyse_in_child(job)
         if self.stop.is_set():
@@ -501,7 +544,7 @@ class Agent:
         log.info("%s analysed in %.0f s: %s", job.id, job.data["analysis_s"],
                  result["summary"]["headline"])
         self._last_result = f"{time.strftime('%H:%M')} {result['summary']['headline']}"
-        target = "upload" if self.uploader.configured else "done"
+        target = "upload" if self.delivers else "done"
         self.spool.move(job, target, "analysed on device")
 
     def _analyse_in_child(self, job: Job) -> bool:
@@ -558,18 +601,36 @@ class Agent:
                                    health=heartbeat["health"])
                 self.uploader.heartbeat(heartbeat)
                 self._ping_health(heartbeat["health"])
-            job = self.spool.next("upload") if self.uploader.configured else None
+            job = self.spool.next("upload") if self.delivers else None
             if job is None:
                 self.stop.wait(3.0)
                 continue
             self._upload(job)
 
+    @property
+    def delivers(self) -> bool:
+        """Whether finished walks go anywhere (a server, the cloud, or both)."""
+        return bool(self.uploader.configured or self.cloud is not None)
+
     def _upload(self, job: Job) -> None:
+        with self._job_lock:
+            if not job.dir.is_dir():
+                return              # deleted while it waited
+            self._upload_locked(job)
+
+    def _upload_locked(self, job: Job) -> None:
         try:
-            reply = self.uploader.send_walk(job)
-        except UploadError as exc:
+            if (self.cloud is not None and job.data.get("processed_on") == "device"
+                    and not (job.data.get("cloud") or {}).get("synced_at")):
+                job.data["cloud"] = self.cloud.sync_walk(job)
+                job.note("sent to the cloud")
+                job.save()
+            reply = self.uploader.send_walk(job) if self.uploader.configured else {}
+        except (UploadError, CloudError) as exc:
+            if isinstance(exc, CloudError):
+                self.cloud.failed(exc)
             job.data["attempts"] = int(job.data.get("attempts", 0)) + 1
-            if exc.permanent:
+            if isinstance(exc, UploadError) and exc.permanent:
                 log.error("%s rejected by server: %s", job.id, exc)
                 self.spool.move(job, "failed", "rejected by server", error=str(exc))
                 return
@@ -579,13 +640,191 @@ class Agent:
             job.save()
             log.warning("%s upload failed (%s); retrying in %.0f s", job.id, exc, delay)
             return
-        job.data["server"] = reply
+        if self.uploader.configured:
+            job.data["server"] = reply
         if not self.settings["storage.keep_raw_after_upload"]:
-            # The server has it; the raw footage of a person does not need to
-            # stay on a device on a corridor wall.
+            # Delivered; the raw footage of a person does not need to stay on
+            # a device on a corridor wall.
             job.clip.unlink(missing_ok=True)
         self.spool.move(job, "done", "uploaded", walk_id=reply.get("walk_id"))
         log.info("%s uploaded", job.id)
+
+    # -- managing stored walks (walks page and dashboard) ----------------------
+    def _find_job(self, job_id: str) -> Optional[Job]:
+        for state in ("recording", "pending", "processing", "upload", "done", "failed"):
+            folder = self.spool.root / state / job_id
+            if folder.is_dir():
+                data = {"id": job_id}
+                try:
+                    data = json.loads((folder / "job.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+                return Job(folder, data)
+        return None
+
+    def _locked(self):
+        if not self._job_lock.acquire(timeout=120):
+            raise RuntimeError("the device is busy uploading; try again in a minute")
+        return self._job_lock
+
+    def delete_walk(self, job_id: str) -> str:
+        """Delete one walk here and, when the cloud is on, there too."""
+        if not job_id or "/" in job_id or "\\" in job_id or job_id.startswith("."):
+            raise ValueError("not a walk id")
+        lock = self._locked()
+        try:
+            job = self._find_job(job_id)
+            public_id = None
+            if job is not None:
+                if job.state == "recording":
+                    raise RuntimeError("this walk is being recorded; delete it when it ends")
+                if job.state == "processing":
+                    raise RuntimeError("this walk is being analysed; delete it when that ends")
+                public_id = ((job.data.get("cloud") or {}).get("video") or {}).get(
+                    "public_id") or (job.data.get("cloud") or {}).get("public_id")
+                shutil.rmtree(job.dir, ignore_errors=True)
+            if self.cloud is not None:
+                self.cloud.queue_deletion(job_id, public_id)
+        finally:
+            lock.release()
+        log.info("walk %s deleted%s", job_id, " (cloud copy queued for deletion)"
+                 if self.cloud is not None else "")
+        self._health_cache = None
+        self._disk_cache = None
+        if job is None and self.cloud is None:
+            raise LookupError("no such walk on this device")
+        where = "on the device" if job is not None else "(not on the device)"
+        return (f"deleted {where}" + ("; cloud copy is being deleted"
+                                      if self.cloud is not None else ""))
+
+    def clear_walks(self) -> str:
+        """Delete every stored walk not being recorded or analysed right now.
+
+        Calibration, settings and the people page's settings are kept.
+        """
+        lock = self._locked()
+        try:
+            removed = skipped = 0
+            for state in ("pending", "upload", "done", "failed"):
+                for job in self.spool.jobs(state):
+                    shutil.rmtree(job.dir, ignore_errors=True)
+                    removed += 1
+            skipped = len(self.spool.jobs("recording")) + len(self.spool.jobs("processing"))
+            self.discarded.clear()
+            if self.cloud is not None:
+                self.cloud.queue_deletion(None, everything=True)
+        finally:
+            lock.release()
+        self._health_cache = None
+        self._disk_cache = None
+        log.warning("all stored walks cleared (%d deleted, %d in progress kept)",
+                    removed, skipped)
+        text = f"{removed} walk(s) deleted on the device"
+        if skipped:
+            text += f"; {skipped} being recorded or analysed were kept"
+        if self.cloud is not None:
+            text += "; all cloud copies are being deleted"
+        return text
+
+    def retry_uploads(self) -> int:
+        n = 0
+        for job in self.spool.jobs("upload"):
+            if job.data.get("next_attempt_at"):
+                job.data["next_attempt_at"] = 0
+                job.save()
+                n += 1
+        return n
+
+    def queue_existing_for_cloud(self) -> int:
+        """Send walks analysed before the cloud was set up."""
+        if self.cloud is None:
+            raise RuntimeError("cloud sync is not enabled on this device")
+        n = 0
+        lock = self._locked()
+        try:
+            for job in self.spool.jobs("done"):
+                if (job.data.get("processed_on") == "device"
+                        and not (job.data.get("cloud") or {}).get("synced_at")
+                        and (job.dir / "result.json").exists()):
+                    self.spool.move(job, "upload", "queued for the cloud")
+                    n += 1
+        finally:
+            lock.release()
+        return n
+
+    # -- control ---------------------------------------------------------------
+    @property
+    def recording_paused(self) -> bool:
+        return bool(self._control.get("recording_paused"))
+
+    def set_recording_paused(self, paused: bool, *, by: str = "walks page") -> None:
+        self._control.update(recording_paused=bool(paused), paused_by=by if paused else None,
+                             changed_at=time.time())
+        self._save_control()
+        log.warning("recording %s from the %s", "paused" if paused else "resumed", by)
+        self._health_cache = None
+
+    def request_restart(self, reason: str) -> None:
+        self._restart_reason = reason
+        self.stop.set()
+
+    def _load_control(self) -> dict:
+        try:
+            data = json.loads((self.settings.root / "control.json").read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_control(self) -> None:
+        try:
+            self.settings.root.mkdir(parents=True, exist_ok=True)
+            path = self.settings.root / "control.json"
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._control), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            log.warning("could not save control.json; pause will not survive a restart")
+
+    # -- cloud -----------------------------------------------------------------
+    def _cloud_loop(self) -> None:
+        runner = CommandRunner(self, self.cloud)
+        poll_s = float(self.settings["cloud.poll_s"])
+        last_logged: dict[str, float] = {}
+
+        def report(what: str, exc: Exception) -> None:
+            self.cloud.failed(exc)
+            now = time.time()
+            if now - last_logged.get(what, 0) > 600:      # once per 10 minutes
+                last_logged[what] = now
+                log.warning("cloud %s failed: %s", what, exc)
+
+        while not self.stop.is_set():
+            try:
+                self.push_cloud_status()
+            except CloudError as exc:
+                report("status", exc)
+            try:
+                runner.run_pending()
+            except CloudError as exc:
+                report("commands", exc)
+            try:
+                if self.cloud.process_deletions():
+                    self._health_cache = None
+            except CloudError as exc:
+                report("deletion", exc)
+            self.stop.wait(poll_s)
+
+    def push_cloud_status(self, force: bool = False) -> None:
+        if self.cloud is None:
+            return
+        now = time.time()
+        if not force and now - self._last_status_push < float(self.settings["cloud.status_s"]):
+            return
+        heartbeat = self._heartbeat()
+        heartbeat["recording"] = self.recording_status()
+        heartbeat["recording"].pop("last", None)
+        self.cloud.push_status(heartbeat)
+        self._last_status_push = now
 
     # -- health ----------------------------------------------------------------
     def _load_health_state(self) -> dict:
@@ -734,6 +973,27 @@ class Agent:
             if isinstance(value, str) and ("not used" in value or "unreadable" in value):
                 issues.append(health_mod.issue(
                     f"calibration_{key}", "warning", f"{key}: {value}"))
+        if self.recording_paused:
+            issues.append(health_mod.issue(
+                "recording_paused", "warning",
+                f"recording paused from the {self._control.get('paused_by') or 'staff'}"))
+        cloud = None
+        if self.settings["cloud.enabled"]:
+            cloud = {"enabled": True, "error": self._cloud_setup_error}
+            if self.cloud is None:
+                issues.append(health_mod.issue(
+                    "cloud_not_started", "error",
+                    f"cloud sync not started: {self._cloud_setup_error}"))
+            else:
+                cloud.update(last_ok_at=_iso(self.cloud.last_ok_at),
+                             error=self.cloud.last_error,
+                             pending_deletions=self.cloud.pending_deletions())
+                quiet = now_wall - (self.cloud.last_ok_at or self._started_wall)
+                if quiet > max(600.0, 5 * float(self.settings["cloud.status_s"])):
+                    issues.append(health_mod.issue(
+                        "cloud_unreachable", "warning",
+                        f"cloud not reached for {quiet / 60:.0f} min"
+                        + (f": {self.cloud.last_error}" if self.cloud.last_error else "")))
         if self.settings.get("record.blackout_outside_motion_region", True) \
                 and not getattr(self, "_region_points", None):
             issues.append(health_mod.issue(
@@ -788,6 +1048,8 @@ class Agent:
             "analysis_failures_since_start": self._analysis_failures,
             "clips_since_start": self.clips,
             "too_short_since_start": self.too_short,
+            "recording_paused": self.recording_paused,
+            "cloud": cloud,
         }
         self._health_cache = (now_mono, result)
         return result

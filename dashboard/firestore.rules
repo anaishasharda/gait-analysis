@@ -1,0 +1,65 @@
+rules_version = '2';
+
+// Who may see and do what in the gait dashboard.
+//
+// * Only signed-in accounts listed in the `staff` collection (document id =
+//   the account's uid, added by hand in the Firebase console) can read
+//   anything.
+// * Nobody writes device status or walk records from the browser: the Pi
+//   writes them with its service-account key, which bypasses these rules.
+// * Staff may only *request* actions, by creating a command from the fixed
+//   list below. The Pi runs it and records the outcome. Keep this list in
+//   step with ACTIONS in edge/gaitedge/remote.py.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isStaff() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/staff/$(request.auth.uid));
+    }
+    function validCommand(data) {
+      return data.keys().hasOnly(['action', 'walk_id', 'status', 'created_at',
+                                  'created_by', 'created_by_email'])
+        && data.status == 'pending'
+        && data.created_by == request.auth.uid
+        && data.created_at == request.time
+        && (!('created_by_email' in data) || data.created_by_email == request.auth.token.email)
+        && (data.action in ['refresh_status', 'get_logs', 'pause_recording',
+                            'resume_recording', 'restart_service', 'retry_uploads',
+                            'sync_existing', 'clear_walks']
+            || (data.action == 'delete_walk'
+                && data.walk_id is string
+                && data.walk_id.size() > 0
+                && data.walk_id.size() < 200));
+    }
+
+    match /staff/{uid} {
+      // An account may check whether it is approved; only the console adds staff.
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /devices/{deviceId} {
+      allow read: if isStaff();
+      allow write: if false;
+
+      match /walks/{walkId} {
+        allow read: if isStaff();
+        allow write: if false;
+      }
+
+      match /commands/{commandId} {
+        allow read: if isStaff();
+        allow create: if isStaff() && validCommand(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      // `gaitedge cloud-check` writes here; nothing in the browser needs it.
+      match /checks/{checkId} {
+        allow read, write: if false;
+      }
+    }
+  }
+}

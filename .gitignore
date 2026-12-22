@@ -53,3 +53,8 @@ Thumbs.db
 
 gaitedge-data/
 edge/config/edge.laptop.yaml
+# Firebase keys and local deploy state for dashboard/
+*service-account*.json
+dashboard/.firebase/
+dashboard/.env
+dashboard/public/firebase-config.js

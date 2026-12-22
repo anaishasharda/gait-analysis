@@ -8,6 +8,7 @@
     python -m gaitedge doctor                    # check the install end to end
     python -m gaitedge checkerboard --out b.png  # a board to print for lens-calibrate
     python -m gaitedge lens-calibrate [--video F] # measure a wide lens's distortion
+    python -m gaitedge cloud-check               # test Firebase and Cloudinary access
 
 Floor marks are set in the live view, at http://127.0.0.1:8080/calibrate.
 
@@ -183,6 +184,40 @@ def cmd_lens_calibrate(args) -> int:
     return 0
 
 
+def cmd_cloud_check(args) -> int:
+    """Prove the cloud settings work: write and read this device's status."""
+    from datetime import datetime, timezone
+
+    from .cloud import CloudSync
+
+    s = _settings(args)
+    if not s["cloud.enabled"]:
+        print("cloud.enabled is false in the settings file; nothing to check")
+        return 1
+    try:
+        cloud = CloudSync(s)
+        cloud.firestore.set(f"{cloud.device_path}/checks/last", {
+            "at": datetime.now(timezone.utc), "by": "gaitedge cloud-check"})
+        back = cloud.firestore.get(f"{cloud.device_path}/checks/last")
+        if not back:
+            raise RuntimeError("wrote a test record but could not read it back")
+        print(f"[ok ] Firebase project {cloud.firestore.project_id}: "
+              f"wrote and read devices/{cloud.device_id}")
+        commands = cloud.pending_commands()
+        print(f"[ok ] dashboard commands readable ({len(commands)} pending)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[FAIL] Firebase: {exc}")
+        return 1
+    if s["cloud.upload_video"]:
+        try:
+            cloud.cloudinary.ping()
+            print(f"[ok ] Cloudinary account {s['cloud.cloudinary.cloud_name']} reachable")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[FAIL] Cloudinary: {exc}")
+            return 1
+    return 0
+
+
 def cmd_doctor(args) -> int:
     from .doctor import run_checks
 
@@ -237,6 +272,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="where to save (default: storage/lens.json)")
     p.add_argument("--force", action="store_true", help="save even a poor fit")
     p.set_defaults(func=cmd_lens_calibrate)
+
+    p = sub.add_parser("cloud-check", help="test the Firebase and Cloudinary settings")
+    p.set_defaults(func=cmd_cloud_check)
     return parser
 
 

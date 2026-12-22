@@ -1,13 +1,20 @@
 """The live view's **walks** page: what is stored, what is being analysed, and
 what each walk measured.
 
-Read-only. It reads the on-disk queue (``spool/``) directly, so it shows the
-same thing after a restart as before it, and it never moves or changes a job.
+It reads the on-disk queue (``spool/``) directly, so it shows the same thing
+after a restart as before it. The only changes it makes are the ones a person
+asks for, and like calibration they are accepted only from the device itself
+(an SSH tunnel counts) unless ``preview.allow_remote_changes`` is set:
+deleting one walk, clearing all walks, and pausing or resuming recording.
+With cloud sync on, a deletion also removes the cloud copy.
 
 * ``/walks``                    the page
 * ``/walks/list``               queue summary and every stored walk (JSON)
 * ``/walks/job/<id>``           one walk: its history, result and analysis log
 * ``/walks/media/<id>/overlay.mp4``  the annotated replay (device only)
+* ``POST /walks/delete``  ``{"id": ...}``        delete one walk
+* ``POST /walks/clear``   ``{"confirm": "clear"}``  delete every stored walk
+* ``POST /walks/recording``  ``{"paused": true|false}``  pause or resume
 
 The replay shows a person, so like calibration changes it is served only to
 the device itself (an SSH or VS Code tunnel counts) unless
@@ -41,6 +48,39 @@ def routes(agent: "Agent") -> tuple[dict, dict]:
     get = {"/walks": page.html, "/walks/": page.html, "/walks/list": page.listing}
     prefix = {"/walks/job/": page.job, "/walks/media/": page.media}
     return get, prefix
+
+
+def post_routes(agent: "Agent") -> dict:
+    """The page's changes: delete, clear, pause. Loopback-only (see preview)."""
+
+    def delete(body: dict):
+        job_id = str(body.get("id") or "")
+        if not _JOB_ID.match(job_id):
+            return _json(400, {"ok": False, "message": "not a walk id"})
+        try:
+            return _json(200, {"ok": True, "message": agent.delete_walk(job_id)})
+        except LookupError as exc:
+            return _json(404, {"ok": False, "message": str(exc)})
+        except (RuntimeError, ValueError) as exc:
+            return _json(409, {"ok": False, "message": str(exc)})
+
+    def clear(body: dict):
+        if body.get("confirm") != "clear":
+            return _json(400, {"ok": False, "message": 'send {"confirm": "clear"}'})
+        try:
+            return _json(200, {"ok": True, "message": agent.clear_walks()})
+        except RuntimeError as exc:
+            return _json(409, {"ok": False, "message": str(exc)})
+
+    def recording(body: dict):
+        paused = body.get("paused")
+        if not isinstance(paused, bool):
+            return _json(400, {"ok": False, "message": 'send {"paused": true} or false'})
+        agent.set_recording_paused(paused, by="walks page")
+        return _json(200, {"ok": True, "message": "recording paused" if paused
+                           else "recording resumed"})
+
+    return {"/walks/delete": delete, "/walks/clear": clear, "/walks/recording": recording}
 
 
 def _json(status: int, payload) -> tuple:
@@ -106,6 +146,8 @@ class _WalksPage:
             "recording": getattr(self.agent, "_clip_started", None) is not None,
             "processing_mode": mode,
             "server": bool(self.agent.uploader.configured),
+            "cloud": getattr(self.agent, "cloud", None) is not None,
+            "changes_allowed": bool(self.settings["preview.allow_remote_changes"]),
             "counts": {s: sum(1 for r in jobs if r["state"] == s) for s in STATES},
             "sizes_mb": sizes,
             "disk": {
@@ -202,6 +244,7 @@ class _WalksPage:
             "size_mb": round(size / 1e6, 1),
             "has_overlay": "overlay.mp4" in names, "has_clip": d.get("clip", "clip.mkv") in names,
             "walk_id": (d.get("server") or {}).get("walk_id"),
+            "in_cloud": bool((d.get("cloud") or {}).get("synced_at")),
         }
         if job.state == "processing":
             started = _event_time(history, "analysis started")
@@ -457,6 +500,12 @@ PAGE = r"""<!doctype html>
   .recfacts{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.4rem 1.2rem;margin-top:.7rem}
   .recfacts div{color:var(--muted);font-size:.86rem} .recfacts b{color:var(--ink);font-weight:600}
   code{background:var(--card2);padding:.1rem .35rem;border-radius:4px;font-size:.82rem}
+  .btn{background:var(--line);color:var(--ink);border:0;border-radius:8px;padding:.35rem .8rem;cursor:pointer;font:inherit}
+  .btn.danger{background:#5a2620;color:#ffc2b8} .btn.danger:hover{background:#7a2e25}
+  .btn:disabled{opacity:.5;cursor:default}
+  .actions{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-top:.7rem}
+  #toast{position:fixed;bottom:1rem;left:50%;transform:translateX(-50%);background:var(--card);border:1px solid var(--line);
+    border-radius:10px;padding:.6rem 1rem;max-width:90vw;box-shadow:0 6px 24px #0008} #toast.bad{border-color:var(--bad)}
 </style></head><body><main>
 <h1><span>Walks <span id="dev" class="muted" style="font-size:.9rem;font-weight:400"></span></span>
   <a href="/">live view</a><a href="/people">people</a><a href="/calibrate">calibrate</a>
@@ -467,7 +516,9 @@ PAGE = r"""<!doctype html>
 <div id="detail"></div>
 
 <div class="card">
-  <div class="filters" id="filters"></div>
+  <div style="display:flex;gap:.6rem;align-items:flex-start;flex-wrap:wrap">
+    <div class="filters" id="filters" style="flex:1"></div>
+    <button class="btn danger" id="clearAll" title="delete every stored walk">Clear all walks…</button></div>
   <div class="scroll"><table>
     <thead><tr><th>Recorded</th><th>State</th><th class="num">Length</th><th>Result</th>
       <th class="num">Quality</th><th class="num">Strides</th><th class="num">Speed</th><th class="num">Cadence</th>
@@ -481,6 +532,7 @@ PAGE = r"""<!doctype html>
   <div class="scroll"><table><thead><tr><th>Recorded</th><th class="num">Length</th><th>Reason</th><th>When</th></tr></thead>
   <tbody id="discarded"></tbody></table></div></div>
 </main>
+<div id="toast" hidden></div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -504,7 +556,7 @@ function renderTiles(d){
   let analysing='idle', sub='';
   if(cur){analysing=dur(cur.elapsed_s);sub=!cur.expected_s?'running':cur.elapsed_s>cur.expected_s?`longer than usual (~${dur(cur.expected_s)})`:`usually about ~${dur(cur.expected_s)}`;}
   const tiles=[
-    tile('Analysis', esc(d.processing_mode||'–'), d.server?'results sent to the server':'results kept on device'),
+    tile('Analysis', esc(d.processing_mode||'–'), [d.server&&'sent to the server',d.cloud&&'synced to the cloud dashboard'].filter(Boolean).join(' · ')||'results kept on device'),
     tile('Waiting', waiting, d.backlog_s!=null&&waiting?`about ${dur(d.backlog_s)} of analysis left`:(waiting?'no timing yet':'queue empty')),
     tile('Analysing', analysing, sub, cur&&cur.expected_s?cur.elapsed_s/cur.expected_s:null),
     tile('Done', c.done, `${c.upload} to upload · ${c.failed} failed`),
@@ -584,18 +636,36 @@ function renderRecording(d){
     r.enabled?`Clip rules <b>stop after ${st.stop_after_s}s still · keep ≥ ${st.min_clip_s}s · max ${st.max_clip_s}s</b>`:'',
     `Camera <b>${cam.width}×${cam.height} @ ${cam.fps} fps · ${esc(cam.sensor_mode)} view</b>`,
   ].filter(Boolean);
-  const how=r.enabled
-    ?`To stop new recordings (queued walks are still analysed): set <code>trigger.mode: manual</code> in <code>/etc/gaitedge/edge.yaml</code> and restart the service.`
-    :`To record again: set <code>trigger.mode: motion</code> in <code>/etc/gaitedge/edge.yaml</code> and restart the service.`;
+  const how=!r.enabled
+    ?`Manual mode: to record automatically, set <code>trigger.mode: motion</code> in <code>/etc/gaitedge/edge.yaml</code> and restart the service.`
+    :r.paused?`<button class="btn" onclick="setPaused(false)">Resume recording</button>`
+    :`<button class="btn" onclick="setPaused(true)">Pause recording</button> <span>queued walks are still analysed; the pause survives a restart</span>`;
   el.innerHTML=`<div class="rechead"><span class="dot ${esc(r.now.replace(' ','-'))}"></span>
       <span class="big">${now}</span><span class="muted">${esc(r.detail)}</span></div>
     <div class="recfacts">${facts.map(f=>`<div>${f}</div>`).join('')}</div>
-    <p class="muted" style="margin:.7rem 0 0;font-size:.82rem">${how}</p>`;
+    <div class="actions muted" style="font-size:.82rem">${how}</div>`;
 }
+
+function toast(msg,bad){const t=$('toast');t.textContent=msg;t.className=bad?'bad':'';t.hidden=false;
+  clearTimeout(toast.t);toast.t=setTimeout(()=>t.hidden=true,6000);}
+async function act(path,body){
+  try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({message:'HTTP '+r.status}));toast(d.message||('HTTP '+r.status),!r.ok);return r.ok;}
+  catch(e){toast('service not reachable',true);return false;}}
+async function deleteWalk(id){
+  const cloud=last&&last.cloud?' It is also deleted from the cloud dashboard and video storage.':'';
+  if(!confirm('Delete this walk, its video and its results from the device?'+cloud+'\n\nThis cannot be undone.'))return;
+  if(await act('/walks/delete',{id})){select(null);poll(true);}}
+$('clearAll').onclick=async()=>{
+  const n=last?last.jobs.length:0, cloud=last&&last.cloud?' and every walk of this device in the cloud':'';
+  const typed=prompt(`Delete all ${n} stored walks on this device${cloud}? Walks being recorded or analysed right now are kept. Calibration and settings are kept.\n\nThis cannot be undone. Type CLEAR to confirm.`);
+  if(typed===null)return; if(typed.trim().toUpperCase()!=='CLEAR'){toast('not cleared: type CLEAR to confirm',true);return;}
+  if(await act('/walks/clear',{confirm:'clear'})){select(null);poll(true);}};
+async function setPaused(p){if(await act('/walks/recording',{paused:p}))poll(true);}
 
 function render(){if(!last)return;renderRecording(last);renderTiles(last);renderFilters(last);renderRows(last);renderDiscarded(last);}
 
-async function poll(){
+async function poll(once){
   try{const r=await fetch('/walks/list',{cache:'no-store'});last=await r.json();
     $('dev').textContent=[last.device,last.site].filter(Boolean).join(' · ');
     $('updated').textContent='updated '+new Date().toLocaleTimeString();render();
@@ -603,7 +673,7 @@ async function poll(){
     if(selected){const j=last.jobs.find(x=>x.id===selected);
       if(j&&detailFor&&detailFor.state!==j.state)loadDetail(selected);}
   }catch(e){$('updated').innerHTML='<span class="bad">service not reachable</span>';}
-  setTimeout(poll,3000);
+  if(!once)setTimeout(poll,3000);
 }
 
 function select(id){selected=id;history.replaceState(null,'',id?'#'+encodeURIComponent(id):location.pathname);
@@ -668,6 +738,9 @@ function detailHtml(d){
   h+=`<h3>History</h3><ol class="hist">`+(j.history||[]).map(e=>{const extra=Object.entries(e).filter(([k])=>!['at','event'].includes(k))
       .map(([k,v])=>`${k}: ${typeof v==='number'?(+v).toFixed(1):v}`).join(', ');
       return `<li><b>${esc(e.event)}</b> · ${when(e.at)}${extra?` <span>(${esc(extra)})</span>`:''}</li>`;}).join('')+`</ol>`;
+  if(!['recording','processing'].includes(j.state))
+    h+=`<div class="actions"><button class="btn danger" onclick="deleteWalk('${esc(j.id)}')">Delete this walk…</button>`+
+      (d.job.cloud&&d.job.cloud.synced_at?'<span class="muted">also deletes the cloud copy</span>':'')+`</div>`;
   h+=`<h3>Files</h3><dl>`+d.files.map(f=>`<dt>${esc(f.name)}</dt><dd>${f.mb} MB</dd>`).join('')+`</dl>`;
   if(r&&r.notes&&r.notes.length)h+=`<details style="margin-top:.8rem"><summary>Analysis notes (${r.notes.length})</summary><ul>`+
       r.notes.map(n=>`<li class="muted">${esc(n)}</li>`).join('')+`</ul></details>`;

@@ -199,7 +199,7 @@ class Preview:
                     return self._send(404, "text/plain", b"not found")
                 if not (preview._allow_remote_changes or _is_local(self.client_address[0])):
                     return self._send(403, "application/json", json.dumps(
-                        {"ok": False, "message": "calibration can only be changed from the "
+                        {"ok": False, "message": "changes can only be made from the "
                          "device itself (or set preview.allow_remote_changes)"}).encode())
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > 1_000_000:

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Gait devices</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">Gait devices</div>
+    <div id="who" class="muted"></div>
+    <button id="signOut" class="btn ghost" hidden>Sign out</button>
+  </header>
+
+  <main>
+    <!-- signed out -->
+    <section id="login" class="card narrow" hidden>
+      <h1>Sign in</h1>
+      <p class="muted">Staff accounts only. Recordings of residents are shown after sign-in.</p>
+      <form id="loginForm">
+        <label>Email <input id="email" type="email" autocomplete="username" required></label>
+        <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+        <button class="btn primary" type="submit">Sign in</button>
+        <button class="btn ghost" type="button" id="reset">Forgot password</button>
+      </form>
+      <p id="loginMsg" class="msg"></p>
+    </section>
+
+    <!-- signed in but not on the staff list -->
+    <section id="notStaff" class="card narrow" hidden>
+      <h1>Not approved yet</h1>
+      <p>This account is signed in but is not on the staff list, so no data is shown.</p>
+      <p class="muted">Ask an administrator to add a document with this id to the
+        <code>staff</code> collection in the Firebase console:</p>
+      <p><code id="uid"></code></p>
+    </section>
+
+    <!-- the dashboard -->
+    <section id="app" hidden>
+      <div id="devices" class="devices"></div>
+      <div id="device"></div>
+      <div id="walkDetail"></div>
+      <section class="card" id="walksCard" hidden>
+        <div class="row">
+          <h2>Walks</h2>
+          <span id="walkCount" class="muted"></span>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Recorded</th><th>Result</th><th class="num">Speed</th>
+              <th class="num">Cadence</th><th class="num">Quality</th><th class="num">Strides</th>
+              <th class="num">Length</th><th>Video</th></tr></thead>
+            <tbody id="walks"></tbody>
+          </table>
+        </div>
+        <p id="noWalks" class="muted" hidden>No walks from this device yet.</p>
+      </section>
+      <section class="card" id="commandsCard" hidden>
+        <h2>Recent actions</h2>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Requested</th><th>Action</th><th>By</th><th>Status</th><th>Result</th></tr></thead>
+            <tbody id="commands"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+  <div id="toast" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

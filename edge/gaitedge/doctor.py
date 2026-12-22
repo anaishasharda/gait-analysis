@@ -33,12 +33,33 @@ def run_checks(settings: Settings) -> bool:
     check("camera frame rate", lambda: _camera(settings))
     if settings["upload.server_url"]:
         check("server", lambda: _server(settings))
+    if settings["cloud.enabled"]:
+        check("cloud settings", lambda: _cloud(settings))
     check("calibration", lambda: _calibration(settings))
     check("benchmark", lambda: _bench(settings))
 
     for ok, name, detail in results:
         print(f"[{'ok ' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
     return all(ok for ok, _, _ in results)
+
+
+def _cloud(settings: Settings) -> str:
+    """Offline checks only; `gaitedge cloud-check` talks to the services."""
+    import json
+    from pathlib import Path
+
+    import google.auth  # noqa: F401 - installed?
+
+    path = Path(settings["cloud.service_account_file"])
+    if not path.is_file():
+        raise RuntimeError(f"{path} not found (Firebase service-account key)")
+    info = json.loads(path.read_text(encoding="utf-8"))
+    if info.get("type") != "service_account":
+        raise RuntimeError(f"{path} is not a service-account key")
+    project = settings["cloud.firebase_project_id"] or info.get("project_id")
+    video = (f", videos to Cloudinary {settings['cloud.cloudinary.cloud_name']}"
+             if settings["cloud.upload_video"] else ", no videos")
+    return f"Firebase project {project}{video}; run `gaitedge cloud-check` to test access"
 
 
 def _imports() -> str:
