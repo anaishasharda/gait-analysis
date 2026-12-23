@@ -129,14 +129,17 @@ class OpenCVSource(FrameSource):
         import cv2
 
         index = settings["camera.index"]
-        api = cv2.CAP_V4L2 if hasattr(cv2, "CAP_V4L2") and _is_linux() else cv2.CAP_ANY
+        api = _opencv_api(cv2)
         self._cap = cv2.VideoCapture(index, api)
         if not self._cap.isOpened():
             raise CameraError(f"could not open camera {index}. {_v4l2_hint(index)}")
-        self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(settings["camera.width"]))
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(settings["camera.height"]))
         self._cap.set(cv2.CAP_PROP_FPS, float(settings["camera.fps"]))
+        # Set MJPEG last. On Windows, setting size/fps after the format can
+        # silently fall back to YUY2, whose 1280x720 mode is only 10 fps
+        # even though the driver still reports the requested 30 fps.
+        self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         self.width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self.fps = float(self._cap.get(cv2.CAP_PROP_FPS) or settings["camera.fps"])
@@ -215,6 +218,20 @@ def _is_linux() -> bool:
     import sys
 
     return sys.platform.startswith("linux")
+
+
+def _is_windows() -> bool:
+    import sys
+
+    return sys.platform.startswith("win")
+
+
+def _opencv_api(cv2) -> int:
+    if _is_linux() and hasattr(cv2, "CAP_V4L2"):
+        return cv2.CAP_V4L2
+    if _is_windows() and hasattr(cv2, "CAP_DSHOW"):
+        return cv2.CAP_DSHOW
+    return cv2.CAP_ANY
 
 
 def _v4l2_hint(index) -> str:

@@ -46,6 +46,52 @@ def test_a_dropped_frame_survives_as_a_gap(tmp_path, codec):
     assert grid.dropped == 5
 
 
+def test_windows_webcam_uses_directshow_and_sets_mjpg_last(monkeypatch, settings_factory):
+    import sys
+    import types
+
+    from gaitedge import camera
+
+    calls = []
+
+    class FakeCapture:
+        def __init__(self, index, api):
+            calls.append(("open", index, api))
+
+        def isOpened(self):
+            return True
+
+        def set(self, prop, value):
+            calls.append(("set", prop, value))
+            return True
+
+        def get(self, prop):
+            return {10: 1280, 11: 720, 12: 30}[prop]
+
+    fake_cv2 = types.SimpleNamespace(
+        CAP_ANY=0, CAP_DSHOW=700, CAP_PROP_FRAME_WIDTH=10,
+        CAP_PROP_FRAME_HEIGHT=11, CAP_PROP_FPS=12, CAP_PROP_FOURCC=13,
+        VideoCapture=FakeCapture,
+        VideoWriter_fourcc=lambda *chars: "".join(chars))
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    monkeypatch.setattr(camera, "_is_linux", lambda: False)
+    monkeypatch.setattr(camera, "_is_windows", lambda: True)
+
+    settings = settings_factory(camera__backend="opencv", camera__index=1,
+                                camera__width=1280, camera__height=720,
+                                camera__fps=30)
+    source = camera.OpenCVSource(settings)
+
+    assert (source.width, source.height, source.fps) == (1280, 720, 30)
+    assert calls == [
+        ("open", 1, 700),
+        ("set", 10, 1280),
+        ("set", 11, 720),
+        ("set", 12, 30.0),
+        ("set", 13, "MJPG"),
+    ]
+
+
 def test_background_writer_never_blocks_the_camera(tmp_path):
     from gaitedge.recorder import BackgroundWriter, ClipWriter
 
