@@ -231,6 +231,7 @@ function deletingIds() {
   for (const c of state.commands) {
     if (!["pending", "running"].includes(c.status)) continue;
     if (c.action === "delete_walk") ids.add(c.walk_id);
+    if (c.action === "delete_walks" && Array.isArray(c.walk_ids)) c.walk_ids.forEach((id) => ids.add(id));
     if (c.action === "clear_walks") all = true;
   }
   return { ids, all };
@@ -336,13 +337,14 @@ function closeWalk() { state.walkId = null; $("walkDetail").innerHTML = ""; rend
 const ACTION_NAMES = {
   refresh_status: "Refresh status", get_logs: "Get logs", pause_recording: "Pause recording",
   resume_recording: "Resume recording", restart_service: "Restart service", retry_uploads: "Retry uploads",
-  sync_existing: "Send older walks", delete_walk: "Delete walk", clear_walks: "Clear all walks",
+  sync_existing: "Send older walks", delete_walk: "Delete walk", delete_walks: "Delete walks",
+  clear_walks: "Clear all walks",
 };
 
 function renderCommands() {
   $("commands").innerHTML = state.commands.map((c) => `<tr>
     <td style="white-space:nowrap">${esc(when(c.created_at))}</td>
-    <td>${esc(ACTION_NAMES[c.action] || c.action)}${c.walk_id ? `<div class="muted" style="font-size:.78rem">${esc(c.walk_id)}</div>` : ""}</td>
+    <td>${esc(ACTION_NAMES[c.action] || c.action)}${c.walk_id ? `<div class="muted" style="font-size:.78rem">${esc(c.walk_id)}</div>` : ""}${Array.isArray(c.walk_ids) ? `<div class="muted" style="font-size:.78rem">${c.walk_ids.length} walk(s)</div>` : ""}</td>
     <td class="muted">${esc(c.created_by_email || "")}</td>
     <td>${pill(c.status, c.status)}</td>
     <td>${esc(c.result || "")}${c.output ? `<details><summary class="muted">show</summary><pre>${esc(c.output)}</pre></details>` : ""}</td>

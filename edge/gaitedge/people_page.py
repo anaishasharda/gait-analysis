@@ -488,6 +488,7 @@ PAGE = r"""<!doctype html>
   .faces img{width:72px;height:72px;object-fit:cover;border-radius:6px;margin:0 4px 4px 0;background:var(--card2)}
   video{width:100%;max-width:820px;border-radius:8px;background:#000;display:block;margin:.4rem 0}
   .close{float:right;background:var(--line);color:var(--ink);border:0;border-radius:8px;padding:.3rem .7rem;cursor:pointer}
+  .dangerbtn{background:#5a2620;color:#ffc2b8;border:0;border-radius:8px;padding:.45rem .8rem;cursor:pointer;font-weight:700}
   .note{color:var(--muted);font-size:.83rem;margin:.5rem 0 0}
   .empty{color:var(--muted);padding:1rem 0}
   details summary{cursor:pointer;color:var(--muted)}
@@ -596,9 +597,28 @@ function renderDetail(){
       <td style="white-space:nowrap"><a href="/walks#${encodeURIComponent(w.id)}" onclick="event.stopPropagation()">details</a></td></tr>
       <tr class="player" data-for="${esc(w.id)}" hidden><td colspan="10"></td></tr>`;
   }
-  h+=`</tbody></table></div><p class="note">Click a walk to play its annotated replay here; “details” opens its full result.</p></div>`;
+  h+=`</tbody></table></div><p class="note">Click a walk to play its annotated replay here; “details” opens its full result.</p>
+    <p><button class="dangerbtn" id="deleteGroup">Delete all ${g.size} walk${g.size>1?'s':''} for this person…</button></p>
+    <p class="note">Deletes every walk listed above on this device and, when cloud sync is on, its cloud copy and replay video. Check the faces first: groups are suggestions and may include another person or miss walks in another group.</p></div>`;
   $('detail').innerHTML=h;
   $('detail').querySelectorAll('tr.walk').forEach(tr=>tr.onclick=()=>togglePlayer(tr.dataset.id,g));
+  $('deleteGroup').onclick=()=>deleteGroup(g);
+}
+
+async function deleteGroup(g){
+  const ids=g.walks.map(w=>w.id);
+  if(!confirm(`Delete all ${ids.length} walk${ids.length>1?'s':''} listed for ${label(g.index)}?\n\n`+
+    'This deletes the device copies, cloud records and replay videos. It cannot be undone.\n\n'+
+    'Groups are suggestions: check the faces above first. Walks of this person in another group are not deleted.'))return;
+  try{
+    const r=await fetch('/walks/delete-many',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ids})});
+    const out=await r.json().catch(()=>({}));
+    if(!r.ok||!out.ok)throw new Error(out.message||('delete failed ('+r.status+')'));
+    alert(out.message);
+    selected=null;history.replaceState(null,'',location.pathname+location.search);
+    await load();
+  }catch(e){alert(e.message);}
 }
 
 function togglePlayer(id,g){

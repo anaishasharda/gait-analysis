@@ -20,8 +20,8 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/staff/$(request.auth.uid));
     }
     function validCommand(data) {
-      return data.keys().hasOnly(['action', 'walk_id', 'status', 'created_at',
-                                  'created_by', 'created_by_email'])
+      return data.keys().hasOnly(['action', 'walk_id', 'walk_ids', 'status',
+                                  'created_at', 'created_by', 'created_by_email'])
         && data.status == 'pending'
         && data.created_by == request.auth.uid
         && data.created_at == request.time
@@ -32,7 +32,11 @@ service cloud.firestore {
             || (data.action == 'delete_walk'
                 && data.walk_id is string
                 && data.walk_id.size() > 0
-                && data.walk_id.size() < 200));
+                && data.walk_id.size() < 200)
+            || (data.action == 'delete_walks'
+                && data.walk_ids is list
+                && data.walk_ids.size() > 0
+                && data.walk_ids.size() <= 500));
     }
 
     match /staff/{uid} {

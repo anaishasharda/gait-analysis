@@ -13,6 +13,7 @@ With cloud sync on, a deletion also removes the cloud copy.
 * ``/walks/job/<id>``           one walk: its history, result and analysis log
 * ``/walks/media/<id>/overlay.mp4``  the annotated replay (device only)
 * ``POST /walks/delete``  ``{"id": ...}``        delete one walk
+* ``POST /walks/delete-many`` ``{"ids": [...]}`` delete a named set of walks
 * ``POST /walks/clear``   ``{"confirm": "clear"}``  delete every stored walk
 * ``POST /walks/recording``  ``{"paused": true|false}``  pause or resume
 
@@ -64,6 +65,18 @@ def post_routes(agent: "Agent") -> dict:
         except (RuntimeError, ValueError) as exc:
             return _json(409, {"ok": False, "message": str(exc)})
 
+    def delete_many(body: dict):
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not ids or len(ids) > 500 \
+                or any(not isinstance(i, str) or not _JOB_ID.match(i) for i in ids):
+            return _json(400, {"ok": False, "message": "send {\"ids\": [walk id, ...]}"})
+        try:
+            return _json(200, {"ok": True, "message": agent.delete_walks(ids)})
+        except LookupError as exc:
+            return _json(404, {"ok": False, "message": str(exc)})
+        except (RuntimeError, ValueError) as exc:
+            return _json(409, {"ok": False, "message": str(exc)})
+
     def clear(body: dict):
         if body.get("confirm") != "clear":
             return _json(400, {"ok": False, "message": 'send {"confirm": "clear"}'})
@@ -80,7 +93,8 @@ def post_routes(agent: "Agent") -> dict:
         return _json(200, {"ok": True, "message": "recording paused" if paused
                            else "recording resumed"})
 
-    return {"/walks/delete": delete, "/walks/clear": clear, "/walks/recording": recording}
+    return {"/walks/delete": delete, "/walks/delete-many": delete_many,
+            "/walks/clear": clear, "/walks/recording": recording}
 
 
 def _json(status: int, payload) -> tuple:

@@ -697,6 +697,44 @@ class Agent:
         return (f"deleted {where}" + ("; cloud copy is being deleted"
                                       if self.cloud is not None else ""))
 
+    def delete_walks(self, job_ids) -> str:
+        """Delete a named set of walks, e.g. every walk in a people group.
+
+        The caller supplies the walk ids: this does not decide who is who.
+        Invalid ids stop the batch before anything is deleted. Walks being
+        recorded or analysed, and walks already gone when the cloud is off,
+        are reported as skipped rather than stopping the rest.
+        """
+        if not isinstance(job_ids, (list, tuple)) or not job_ids:
+            raise ValueError("no walk ids given")
+        if len(job_ids) > 500:
+            raise ValueError("too many walk ids (500 at most)")
+        ids = []
+        for job_id in job_ids:
+            if not isinstance(job_id, str) or not job_id or "/" in job_id \
+                    or "\\" in job_id or job_id.startswith("."):
+                raise ValueError("not a walk id")
+            if job_id not in ids:
+                ids.append(job_id)
+        deleted = skipped = 0
+        last_error: Optional[Exception] = None
+        for job_id in ids:
+            try:
+                self.delete_walk(job_id)
+                deleted += 1
+            except (LookupError, RuntimeError) as exc:
+                skipped += 1
+                last_error = exc
+        if deleted == 0 and last_error is not None:
+            raise last_error
+        text = f"{deleted} walk(s) deleted"
+        if skipped:
+            text += f"; {skipped} skipped ({last_error})"
+        if self.cloud is not None:
+            text += "; cloud copies are being deleted"
+        log.warning("batch walk deletion: %s", text)
+        return text
+
     def clear_walks(self) -> str:
         """Delete every stored walk not being recorded or analysed right now.
 

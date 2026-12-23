@@ -283,6 +283,73 @@ def test_deleting_a_walk_removes_it_here_and_in_the_cloud(cloud_agent):
     assert agent.cloud.pending_deletions() == 0
 
 
+def test_same_person_walks_reach_cloud_then_delete_as_a_group(cloud_agent):
+    """End to end with fakes: two walks of one person and one of another are
+    grouped on the people page, synced to the dashboard's Firestore records,
+    then deleted as that person's group only."""
+    from gaitedge import people_page, walks_page
+
+    agent, firestore, cloudinary = cloud_agent
+    jobs = []
+    for person in (0, 0, 1):
+        job = _analysed_job(agent)
+        result = json.loads((job.dir / "result.json").read_text())
+        embedding = [0.0] * 128
+        embedding[person] = 1.0
+        result["identity"]["faces"] = [{"embedding": embedding, "score": 0.9,
+                                         "size_px": 60, "t": 1.0}]
+        (job.dir / "result.json").write_text(json.dumps(result))
+        jobs.append(job)
+    while agent.spool.jobs("upload"):
+        agent._upload(agent.spool.next("upload"))
+
+    # Dashboard side: all three walk records arrived, with no face data.
+    for job in jobs:
+        doc = firestore.docs[f"devices/test-device/walks/{job.id}"]
+        assert doc["summary"]["headline"] == "Steady walk"
+        assert "identity" not in doc
+    assert len(cloudinary.videos) == 3
+
+    # People side: the same person's two walks form one group.
+    page = people_page.routes(agent)[1]["/people/api/"].__self__
+    groups = page.groups(0.5)["groups"]
+    assert sorted(g["size"] for g in groups) == [1, 2]
+    group = next(g for g in groups if g["size"] == 2)
+    group_ids = [w["id"] for w in group["walks"]]
+    assert sorted(group_ids) == sorted([jobs[0].id, jobs[1].id])
+
+    # An invalid id stops the batch before anything is deleted.
+    status, _, body = walks_page.post_routes(agent)["/walks/delete-many"](
+        {"ids": [group_ids[0], "../etc"]})
+    assert status == 400 and agent._find_job(group_ids[0]) is not None
+
+    status, _, body = walks_page.post_routes(agent)["/walks/delete-many"](
+        {"ids": group_ids})
+    assert status == 200 and b"2 walk(s) deleted" in body
+    assert agent.cloud.process_deletions() == 2
+    for job in jobs[:2]:
+        assert agent._find_job(job.id) is None
+        assert f"devices/test-device/walks/{job.id}" not in firestore.docs
+    assert agent._find_job(jobs[2].id) is not None
+    assert f"devices/test-device/walks/{jobs[2].id}" in firestore.docs
+    assert len(cloudinary.videos) == 1
+
+
+def test_dashboard_can_request_batch_deletion(cloud_agent):
+    from gaitedge.remote import CommandRunner
+
+    agent, firestore, _ = cloud_agent
+    first = _analysed_job(agent, "done")
+    second = _analysed_job(agent, "done")
+    command = _command(firestore, "delete_walks", walk_ids=[first.id, second.id])
+
+    assert CommandRunner(agent, agent.cloud).run_pending() == 1
+    doc = firestore.docs[f"devices/test-device/commands/{command}"]
+    assert doc["status"] == "done" and "2 walk(s) deleted" in doc["result"]
+    assert agent._find_job(first.id) is None
+    assert agent._find_job(second.id) is None
+
+
 def test_a_queued_deletion_waits_out_an_outage(cloud_agent):
     from gaitedge.cloud import CloudError
 

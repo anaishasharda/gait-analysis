@@ -34,6 +34,7 @@ ACTIONS = {
     "retry_uploads": True,
     "sync_existing": True,
     "delete_walk": False,
+    "delete_walks": False,
     "clear_walks": False,
 }
 EXPIRE_S = 15 * 60
@@ -141,6 +142,11 @@ class CommandRunner:
             if not walk_id:
                 raise ValueError("no walk_id given")
             return agent.delete_walk(walk_id), None
+        if action == "delete_walks":
+            walk_ids = command.get("walk_ids")
+            if not isinstance(walk_ids, list) or not walk_ids:
+                raise ValueError("no walk_ids given")
+            return agent.delete_walks(walk_ids), None
         if action == "clear_walks":
             return agent.clear_walks(), None
         raise ValueError(f"unknown action {action!r}")
