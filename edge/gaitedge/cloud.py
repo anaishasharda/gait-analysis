@@ -15,9 +15,15 @@ Firestore layout, one tree per device::
     devices/{device}/commands/{id}   actions requested from the dashboard;
                                      the device runs them and writes back
                                      ``status``, ``result`` and ``output``
+    facilities/{facility}/people/{group}
+                                     staff-facing summary for one group a
+                                     person confirmed on a device: baseline,
+                                     recent medians and walk counts
 
 What is NOT uploaded: the raw clip, face embeddings and body-proportion
-signatures (``identity`` in ``result.json``), and the gait event list. The
+signatures (``identity`` in ``result.json``), and the gait event list. A walk
+carries only a pseudonymous ``person_group_id`` after its group is confirmed
+on the device. The
 replay that is uploaded has everything outside the walking area blacked out
 when ``record.blackout_outside_motion_region`` is on.
 
@@ -37,6 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from .person_groups import PersonAssignments, is_baseline_eligible, is_provisional, person_summary
 from .settings import Settings
 from .spool import Job
 
@@ -330,13 +337,21 @@ class Cloudinary:
 # What a walk looks like in the cloud
 # --------------------------------------------------------------------------
 def walk_document(job: Job, result: dict, settings: Settings,
-                  video: Optional[dict]) -> dict:
+                  video: Optional[dict], assignment: Optional[dict] = None) -> dict:
     """The Firestore record of one analysed walk. No biometric data."""
     data = job.data
     created = parse_time(data.get("created_at")) or datetime.now(timezone.utc)
+    assignment = assignment or {}
+    group_id = assignment.get("person_group_id")
     doc = {
         "id": job.id,
         "device_id": settings.device_id,
+        "facility_id": settings["cloud.facility_id"],
+        "person_group_id": group_id,
+        "person_id": group_id,
+        "grouping_status": assignment.get("grouping_status") or "unassigned",
+        "grouping_confidence": assignment.get("grouping_confidence"),
+        "grouping_reason": assignment.get("grouping_reason") or "group not confirmed on device",
         "site": settings["device.site"] or "",
         "created_at": created,
         "created_at_local": data.get("created_at"),
@@ -352,6 +367,8 @@ def walk_document(job: Job, result: dict, settings: Settings,
     for key in _WALK_SECTIONS:
         if key in result:
             doc[key] = result[key]
+    doc["baseline_eligible"] = is_baseline_eligible(doc)
+    doc["provisional"] = is_provisional(doc)
     return doc
 
 
@@ -375,6 +392,8 @@ class CloudSync:
                                     str(settings["cloud.cloudinary.api_secret"]))
         self.cloudinary = cloudinary
         self.folder = str(settings["cloud.cloudinary.folder"] or "gaitedge").strip("/")
+        self.facility_id = str(settings["cloud.facility_id"])
+        self.assignments = PersonAssignments(settings.root)
         self._deletions_path = settings.root / "cloud_deletions.json"
         self._lock = threading.Lock()
         self.last_ok_at: Optional[float] = None
@@ -387,6 +406,13 @@ class CloudSync:
 
     def walk_path(self, walk_id: str) -> str:
         return f"{self.device_path}/walks/{walk_id}"
+
+    @property
+    def people_path(self) -> str:
+        return f"facilities/{self.facility_id}/people"
+
+    def person_path(self, group_id: str) -> str:
+        return f"{self.people_path}/{group_id}"
 
     def video_prefix(self) -> str:
         return f"{self.folder}/{self.device_id}/"
@@ -415,11 +441,56 @@ class CloudSync:
             cloud["video"] = video
             job.data["cloud"] = cloud
             job.save()
+        assignment = self.assignments.assignment_for(job.id)
         self.firestore.set(self.walk_path(job.id),
-                           walk_document(job, result, self.settings, video))
+                           walk_document(job, result, self.settings, video, assignment))
+        self.sync_people()
         cloud["synced_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self._ok()
         return cloud
+
+    def sync_people(self) -> int:
+        """Rebuild staff-facing person summaries from confirmed-group walks.
+
+        Pilot scale: read this facility's device walk records and group by
+        the pseudonymous id already on each walk. No identity data is read
+        from the device or written to Firestore. Staff-entered name/room on
+        an existing person document are preserved.
+        """
+        devices = self.firestore.list("devices", fields=["facility_id", "device_id"])
+        device_ids = []
+        for device in devices:
+            device_id = device.get("device_id") or device.get("_id")
+            if device_id == self.device_id or device.get("facility_id") == self.facility_id:
+                if device_id and device_id not in device_ids:
+                    device_ids.append(str(device_id))
+        if self.device_id not in device_ids:
+            device_ids.append(self.device_id)
+
+        grouped: dict[str, list[dict]] = {}
+        fields = ["id", "device_id", "facility_id", "person_group_id", "created_at",
+                  "created_at_local", "summary", "metrics", "walk_zone",
+                  "baseline_eligible", "provisional"]
+        for device_id in device_ids:
+            for walk in self.firestore.list(f"devices/{device_id}/walks", fields=fields):
+                group_id = walk.get("person_group_id")
+                if not group_id:
+                    continue
+                if walk.get("facility_id") not in (None, self.facility_id):
+                    continue
+                walk.setdefault("device_id", device_id)
+                grouped.setdefault(str(group_id), []).append(walk)
+
+        existing = {doc["_id"]: doc for doc in self.firestore.list(self.people_path)}
+        for group_id, walks in grouped.items():
+            summary = person_summary(self.facility_id, group_id, walks,
+                                     existing.get(group_id))
+            self.firestore.set(self.person_path(group_id), summary)
+        for group_id in existing:
+            if group_id not in grouped:
+                self.firestore.delete(self.person_path(group_id))
+        self._ok()
+        return len(grouped)
 
     def delete_walk(self, walk_id: str, public_id: Optional[str] = None) -> None:
         """Remove one walk's replay and record from the cloud."""
@@ -429,6 +500,7 @@ class CloudSync:
         if public_id and self.cloudinary is not None:
             self.cloudinary.delete_video(public_id)
         self.firestore.delete(self.walk_path(walk_id))
+        self.sync_people()
         self._ok()
 
     def delete_all_walks(self) -> int:
@@ -438,6 +510,7 @@ class CloudSync:
             self.cloudinary.delete_prefix(self.video_prefix())
         for doc in docs:
             self.firestore.delete(self.walk_path(doc["_id"]))
+        self.sync_people()
         self._ok()
         return len(docs)
 
@@ -489,6 +562,7 @@ class CloudSync:
     def push_status(self, status: dict) -> None:
         self.firestore.set(self.device_path, {
             **status, "device_id": self.device_id,
+            "facility_id": self.facility_id,
             "site": self.settings["device.site"] or "",
             "last_seen": datetime.now(timezone.utc)})
         self._ok()

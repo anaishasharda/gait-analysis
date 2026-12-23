@@ -4,9 +4,10 @@ Each analysed walk already carries up to 8 face embeddings (``identity.faces``
 in ``result.json``). This page groups walks whose faces look alike, so all the
 walks of one person can be seen together. The groups are *suggestions*:
 
-* nothing is named and no list of people is kept -- groups are worked out
-  afresh from the stored walks on every visit, so a walk deleted by pruning
-  simply drops out;
+* nothing is named automatically and suggested groups are worked out afresh
+  from the stored walks on every visit. A person can confirm one suggested
+  group for the staff dashboard; only that group's walk ids and a
+  pseudonymous group id are kept, in ``person_assignments.json``;
 * how alike is "the same person" is a slider on the page, because how well
   faces from a corridor camera separate people depends on the site (small,
   side-on faces separate poorly).
@@ -22,6 +23,7 @@ to the device itself (an SSH or VS Code tunnel counts) unless
 
 * ``/people``                         the page
 * ``/people/api/groups?strict=0.5``   groups (JSON)
+* ``POST /people/confirm-group``      confirm walk ids for the dashboard
 * ``/people/face/<walk id>/<n>.jpg``  face picture n of a walk
 """
 from __future__ import annotations
@@ -60,6 +62,19 @@ def routes(agent: "Agent") -> tuple[dict, dict]:
     get = {"/people": page.html, "/people/": page.html}
     prefix = {"/people/api/": page.api, "/people/face/": page.face}
     return get, prefix
+
+
+def post_routes(agent: "Agent") -> dict:
+    def confirm_group(body: dict):
+        try:
+            result = agent.confirm_person_group(body.get("ids"))
+        except (ValueError, LookupError) as exc:
+            return _json(400, {"ok": False, "message": str(exc)})
+        except RuntimeError as exc:
+            return _json(409, {"ok": False, "message": str(exc)})
+        return _json(200, {"ok": True, **result})
+
+    return {"/people/confirm-group": confirm_group}
 
 
 def _json(status: int, payload) -> tuple:
@@ -159,6 +174,7 @@ class _PeoplePage:
             similarity = walk_similarity([w["embeddings"] for w in with_faces])
             self._sim_cache = (key, similarity)
 
+        confirmed = self.agent.person_assignments.groups()
         out = []
         for members in group_walks(similarity, strict):
             sub = similarity[np.ix_(members, members)]
@@ -176,9 +192,16 @@ class _PeoplePage:
                 # How close the nearest walk outside the group comes: a group
                 # with a near neighbour may really be two groups of one person.
                 nearest = float(similarity[np.ix_(members, others)].max())
+            item_ids = {w["id"] for w in items}
+            overlaps = [(gid, len(item_ids & set(group["walk_ids"])))
+                        for gid, group in confirmed.items()
+                        if item_ids & set(group["walk_ids"])]
             out.append({
                 "id": with_faces[medoid]["id"],     # stable while its face is the best
                 "cover": with_faces[medoid]["id"],
+                "dashboard_group_id": overlaps[0][0] if len(overlaps) == 1 else None,
+                "confirmed_walk_count": overlaps[0][1] if len(overlaps) == 1 else 0,
+                "confirmed_conflict": len(overlaps) > 1,
                 "size": len(members),
                 "cohesion": round(cohesion, 3) if cohesion is not None else None,
                 "nearest_outside": round(nearest, 3) if nearest is not None else None,
@@ -489,6 +512,8 @@ PAGE = r"""<!doctype html>
   video{width:100%;max-width:820px;border-radius:8px;background:#000;display:block;margin:.4rem 0}
   .close{float:right;background:var(--line);color:var(--ink);border:0;border-radius:8px;padding:.3rem .7rem;cursor:pointer}
   .dangerbtn{background:#5a2620;color:#ffc2b8;border:0;border-radius:8px;padding:.45rem .8rem;cursor:pointer;font-weight:700}
+  .confirmbtn{background:#16443d;color:#9fe3d5;border:0;border-radius:8px;padding:.45rem .8rem;cursor:pointer;font-weight:700}
+  .confirmbtn:disabled{opacity:.55;cursor:default}
   .note{color:var(--muted);font-size:.83rem;margin:.5rem 0 0}
   .empty{color:var(--muted);padding:1rem 0}
   details summary{cursor:pointer;color:var(--muted)}
@@ -504,9 +529,11 @@ PAGE = r"""<!doctype html>
     <label><input type="checkbox" id="singles"> show people seen in one walk only</label>
   </div>
   <p class="note" id="summary"></p>
-  <p class="note">Groups are suggestions from face similarity, worked out on this device from the walks it holds;
-    nobody is named and no list of people is kept. Lower the slider if one person is split into several groups;
-    raise it if different people are mixed together. Small or side-on faces match poorly, so expect some mistakes.</p>
+  <p class="note">Groups are suggestions from face similarity, worked out on this device from the walks it holds.
+    Nobody is named automatically. Open a group and confirm it only after checking the faces: confirmation lets
+    the staff dashboard show those walks together under a pseudonymous group id. Face pictures and embeddings stay
+    on this device. Lower the slider if one person is split into several groups; raise it if different people are
+    mixed together. Small or side-on faces match poorly, so expect some mistakes.</p>
 </div>
 
 <div id="detail"></div>
@@ -559,6 +586,8 @@ function render(){
       <div class="name">${label(g.index)}</div>
       <div class="meta">${g.size} walk${g.size>1?'s':''} · ${g.first===g.last||g.size===1?when(g.last,true):when(g.first,true)+' – '+when(g.last,true)}</div>
       ${g.cohesion!=null?`<div class="meta">faces ${(100*g.cohesion).toFixed(0)}% alike within the group</div>`:''}
+      ${g.dashboard_group_id?`<div class="meta">confirmed for dashboard (${g.confirmed_walk_count} of ${g.size} walks)</div>`:''}
+      ${g.confirmed_conflict?`<div class="meta warn">walks already confirmed in different groups</div>`:''}
       ${others.length?`<div class="strip">${others.map(id=>face(id,0)).join('')}</div>`:''}
     </div>`;}).join('');
   $('people').querySelectorAll('.person').forEach(el=>el.onclick=()=>select(el.dataset.id));
@@ -597,12 +626,30 @@ function renderDetail(){
       <td style="white-space:nowrap"><a href="/walks#${encodeURIComponent(w.id)}" onclick="event.stopPropagation()">details</a></td></tr>
       <tr class="player" data-for="${esc(w.id)}" hidden><td colspan="10"></td></tr>`;
   }
+  const allConfirmed=g.dashboard_group_id&&g.confirmed_walk_count===g.size;
   h+=`</tbody></table></div><p class="note">Click a walk to play its annotated replay here; “details” opens its full result.</p>
+    <p><button class="confirmbtn" id="confirmGroup" ${allConfirmed||g.confirmed_conflict?'disabled':''}>${allConfirmed?'Confirmed for dashboard':g.dashboard_group_id?'Confirm these walks for dashboard':'Confirm this group for dashboard'}</button></p>
+    <p class="note">${g.confirmed_conflict?'Some walks above are already confirmed in different dashboard groups. Group correction is not in this slice, so this suggested group cannot be confirmed as shown.':'Confirmation is a human decision after checking the faces. Only a pseudonymous group id and gait measures sync; face pictures and embeddings stay on this device. New walks are not added automatically yet: confirm the updated group again when they appear.'}</p>
     <p><button class="dangerbtn" id="deleteGroup">Delete all ${g.size} walk${g.size>1?'s':''} for this person…</button></p>
     <p class="note">Deletes every walk listed above on this device and, when cloud sync is on, its cloud copy and replay video. Check the faces first: groups are suggestions and may include another person or miss walks in another group.</p></div>`;
   $('detail').innerHTML=h;
   $('detail').querySelectorAll('tr.walk').forEach(tr=>tr.onclick=()=>togglePlayer(tr.dataset.id,g));
+  $('confirmGroup').onclick=()=>confirmGroup(g);
   $('deleteGroup').onclick=()=>deleteGroup(g);
+}
+
+async function confirmGroup(g){
+  const ids=g.walks.map(w=>w.id);
+  if(!confirm(`Confirm these ${ids.length} walk${ids.length>1?'s':''} as one person for the staff dashboard?\n\n`+
+    'Check the faces above first. Only a pseudonymous group id and gait measures sync; face pictures and embeddings stay on this device.'))return;
+  try{
+    const r=await fetch('/people/confirm-group',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ids})});
+    const out=await r.json().catch(()=>({}));
+    if(!r.ok||!out.ok)throw new Error(out.message||('confirm failed ('+r.status+')'));
+    alert(out.cloud_enabled?`Confirmed. ${out.queued} already-synced walk(s) queued to sync again; the person will appear on the dashboard after sync.`:'Confirmed on this device. Turn on cloud sync to show this person on the dashboard.');
+    await load();
+  }catch(e){alert(e.message);}
 }
 
 async function deleteGroup(g){

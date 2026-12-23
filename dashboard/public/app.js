@@ -1,4 +1,4 @@
-// Gait devices dashboard: status, walks and safe actions for every Pi.
+// CadenceCare dashboard: people first, then walks and device administration.
 //
 // Reads what firestore.rules allow a signed-in staff account to read, and asks
 // a device to do something by creating a command document. The device runs
@@ -9,8 +9,8 @@ import {
   getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  getFirestore, collection, doc, getDoc, onSnapshot, query, orderBy, limit, addDoc,
-  serverTimestamp,
+  getFirestore, collection, collectionGroup, doc, getDoc, onSnapshot, query, where,
+  orderBy, limit, addDoc, updateDoc, serverTimestamp,
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig, OFFLINE_AFTER_S } from "./firebase-config.js";
 
@@ -23,8 +23,10 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 const state = {
-  user: null, devices: {}, deviceId: null, walks: [], commands: [], walkId: null,
-  unsub: { devices: null, walks: null, commands: null },
+  user: null, view: "people", devices: {}, deviceId: null, walks: [], commands: [],
+  walkId: null, pendingWalkId: null, people: [], personId: null, personWalks: [],
+  peopleSearch: "", peopleFilter: "all", peopleError: "", personFormDirty: false,
+  unsub: { devices: null, walks: null, commands: null, people: null, personWalks: null },
 };
 
 // ---------------------------------------------------------------- helpers
@@ -76,6 +78,40 @@ function safeVideoUrl(video) {
   return video.browser_playable === false ? url.replace("/upload/", "/upload/vc_h264,f_mp4/") : url;
 }
 
+const asNumber = (v) => (v == null || v === "" || isNaN(+v) ? null : +v);
+const signed = (v, d, unit = "") => {
+  const n = asNumber(v);
+  return n == null ? "–" : `${n > 0 ? "+" : ""}${n.toFixed(d)}${unit}`;
+};
+const baselineFormed = (p) =>
+  ["formed", "complete", "completed", "ready"].includes(String(p?.baseline?.status || "").toLowerCase());
+const personName = (p) => (p?.display_name || "").trim() ||
+  `Unnamed group ${p?._unnamedNo || ""}`.trim();
+const personStatus = (p) => ((p?.display_name || "").trim() ? "named" : "unnamed");
+function notSeenRecently(p) {
+  const seen = toDate(p?.last_usable_walk_at || p?.last_seen_at);
+  return !seen || Date.now() - seen.getTime() > 7 * 86400000;
+}
+function baselineProgress(p) {
+  const b = p?.baseline || {};
+  const walks = b.eligible_walks ?? 0, reqWalks = b.required_walks ?? 5;
+  const days = b.distinct_days ?? 0, reqDays = b.required_days ?? 3;
+  return { walks, reqWalks, days, reqDays,
+    pct: Math.min(100, Math.round(100 * Math.min(
+      reqWalks ? walks / reqWalks : 1, reqDays ? days / reqDays : 1))) };
+}
+function walkState(w) {
+  const s = w?.summary || {};
+  if (w?.provisional === true || s.provisional === true) return "provisional";
+  if (w?.baseline_eligible === true || s.baseline_eligible === true) return "eligible";
+  if (w?.baseline_eligible === false || s.baseline_eligible === false) return "not eligible";
+  return "unknown";
+}
+function personForWalk(w) {
+  const id = w?.person_group_id || w?.person_id;
+  return id ? state.people.find((p) => p.person_group_id === id || p._id === id) : null;
+}
+
 // ---------------------------------------------------------------- sign-in
 onAuthStateChanged(auth, async (user) => {
   stopAll();
@@ -88,7 +124,9 @@ onAuthStateChanged(auth, async (user) => {
   try { staff = (await getDoc(doc(db, "staff", user.uid))).exists(); } catch (e) { staff = false; }
   if (!staff) { $("uid").textContent = user.uid; $("notStaff").hidden = false; return; }
   $("app").hidden = false;
+  applyHashRoute();
   watchDevices();
+  watchPeople();
 });
 
 $("loginForm").addEventListener("submit", async (e) => {
@@ -107,10 +145,54 @@ $("signOut").addEventListener("click", () => signOut(auth));
 
 function stopAll() {
   for (const k of Object.keys(state.unsub)) { if (state.unsub[k]) state.unsub[k](); state.unsub[k] = null; }
-  Object.assign(state, { devices: {}, deviceId: null, walks: [], commands: [], walkId: null });
-  for (const id of ["devices", "device", "walkDetail", "walks", "commands"]) $(id).innerHTML = "";
+  Object.assign(state, { devices: {}, deviceId: null, walks: [], commands: [], walkId: null,
+    pendingWalkId: null, people: [], personId: null, personWalks: [], peopleError: "",
+    personFormDirty: false });
+  for (const id of ["devices", "device", "walkDetail", "walks", "commands",
+                    "peopleSummary", "peopleList", "personDetail"]) $(id).innerHTML = "";
   $("walksCard").hidden = true; $("commandsCard").hidden = true;
 }
+
+// ---------------------------------------------------------------- routing
+function setView(view, updateHash = true) {
+  if (!["people", "walks", "devices"].includes(view)) view = "people";
+  state.view = view;
+  $("peopleView").hidden = view !== "people";
+  $("walksView").hidden = view !== "walks";
+  $("devicesView").hidden = view !== "devices";
+  document.querySelectorAll(".navbtn").forEach((b) => {
+    const active = b.dataset.view === view;
+    b.classList.toggle("primary", active);
+    b.setAttribute("aria-current", active ? "page" : "false");
+  });
+  if (updateHash) {
+    const hash = view === "people" && state.personId
+      ? `#people/${encodeURIComponent(state.personId)}` : `#${view}`;
+    if (location.hash !== hash) history.pushState(null, "", hash);
+  }
+}
+function applyHashRoute() {
+  const parts = location.hash.replace(/^#/, "").split("/").filter(Boolean);
+  if (parts[0] === "people" && parts[1]) {
+    const id = decodeURIComponent(parts.slice(1).join("/"));
+    setView("people", false);
+    if (state.personId !== id) selectPerson(id, false);
+  } else if (parts[0] === "walks" || parts[0] === "devices") {
+    setView(parts[0], false);
+  } else {
+    setView("people", false);
+  }
+}
+document.querySelectorAll(".navbtn").forEach((b) =>
+  b.addEventListener("click", () => setView(b.dataset.view)));
+window.addEventListener("hashchange", () => { if (state.user) applyHashRoute(); });
+$("peopleSearch").addEventListener("input", (e) => {
+  state.peopleSearch = e.target.value.trim().toLowerCase(); renderPeople();
+});
+$("peopleFilter").addEventListener("change", (e) => {
+  state.peopleFilter = e.target.value; renderPeople();
+});
+$("walkDevice").addEventListener("change", (e) => selectDevice(e.target.value));
 
 // ---------------------------------------------------------------- data
 function watchDevices() {
@@ -119,8 +201,52 @@ function watchDevices() {
     snap.forEach((d) => (state.devices[d.id] = d.data()));
     const ids = Object.keys(state.devices).sort();
     if (!state.deviceId && ids.length) selectDevice(ids[0]);
-    renderDevices(); renderDevice();
+    renderDevices(); renderDevice(); renderPeopleSummary(); renderWalkDeviceOptions();
   }, (err) => toast(`Could not read devices: ${err.message}`, true));
+}
+
+function watchPeople() {
+  state.unsub.people = onSnapshot(collectionGroup(db, "people"), (snap) => {
+    state.peopleError = "";
+    state.people = snap.docs.map((d) => ({
+      _id: d.id,
+      _facilityId: d.ref.parent.parent?.id || d.data().facility_id || "",
+      ...d.data(),
+    }));
+    state.people.forEach((p) => { p.person_group_id = p.person_group_id || p._id; });
+    const unnamed = state.people
+      .filter((p) => !(p.display_name || "").trim())
+      .sort((a, b) => (toDate(a.first_seen_at)?.getTime() || 0) -
+                      (toDate(b.first_seen_at)?.getTime() || 0) ||
+        a.person_group_id.localeCompare(b.person_group_id));
+    unnamed.forEach((p, i) => (p._unnamedNo = i + 1));
+    state.people.sort((a, b) =>
+      personName(a).localeCompare(personName(b), undefined, { numeric: true }));
+    renderPeople();
+    renderWalks();
+    if (state.personId && !state.personFormDirty) renderPersonDetail();
+  }, (err) => {
+    state.peopleError = err.message;
+    renderPeople();
+    toast(`Could not read people: ${err.message}`, true);
+  });
+}
+
+function selectPerson(id, updateHash = true) {
+  if (state.unsub.personWalks) state.unsub.personWalks();
+  Object.assign(state, { personId: id, personWalks: [], personFormDirty: false });
+  setView("people", updateHash);
+  renderPeople();
+  renderPersonDetail();
+  if (!id) return;
+  state.unsub.personWalks = onSnapshot(
+    query(collectionGroup(db, "walks"), where("person_group_id", "==", id), limit(200)),
+    (snap) => {
+      state.personWalks = snap.docs.map((d) => ({ _id: d.id, ...d.data() }))
+        .sort((a, b) => (toDate(b.created_at)?.getTime() || 0) -
+                        (toDate(a.created_at)?.getTime() || 0));
+      if (!state.personFormDirty) renderPersonDetail();
+    }, (err) => toast(`Could not read this person's walks: ${err.message}`, true));
 }
 
 function selectDevice(id) {
@@ -133,7 +259,11 @@ function selectDevice(id) {
     (snap) => {
       state.walks = snap.docs.map((d) => ({ _id: d.id, ...d.data() }));
       renderWalks();
-      if (state.walkId) renderWalkDetail();
+      if (state.pendingWalkId && state.walks.some((w) => w._id === state.pendingWalkId)) {
+        const pending = state.pendingWalkId;
+        state.pendingWalkId = null;
+        selectWalk(pending);
+      } else if (state.walkId) renderWalkDetail();
     }, (err) => toast(`Could not read walks: ${err.message}`, true));
   state.unsub.commands = onSnapshot(
     query(collection(db, "devices", id, "commands"), orderBy("created_at", "desc"), limit(25)),
@@ -141,7 +271,15 @@ function selectDevice(id) {
       state.commands = snap.docs.map((d) => ({ _id: d.id, ...d.data() }));
       renderCommands(); renderWalks();
     }, (err) => toast(`Could not read actions: ${err.message}`, true));
-  renderDevices(); renderDevice();
+  renderDevices(); renderDevice(); renderWalkDeviceOptions();
+}
+
+function renderWalkDeviceOptions() {
+  const select = $("walkDevice");
+  const ids = Object.keys(state.devices).sort();
+  select.innerHTML = ids.map((id) =>
+    `<option value="${esc(id)}" ${id === state.deviceId ? "selected" : ""}>${esc(state.devices[id].site || id)}</option>`).join("");
+  select.disabled = !ids.length;
 }
 
 async function command(action, extra = {}) {
@@ -156,6 +294,233 @@ async function command(action, extra = {}) {
     toast(online(device) ? "Sent. The device picks it up within about 15 seconds."
       : "Sent, but the device looks offline: it will run when it reconnects (restart, pause and logs expire after 15 minutes).");
   } catch (err) { toast(`Not sent: ${err.message}`, true); }
+}
+
+// ---------------------------------------------------------------- people
+function renderPeopleSummary() {
+  const people = state.people;
+  const onlineCount = Object.values(state.devices).filter(online).length;
+  $("peopleSummary").innerHTML = [
+    tile("People", people.length, "confirmed groups"),
+    tile("Baseline forming", people.filter((p) => !baselineFormed(p)).length, "not enough walks or days yet"),
+    tile("Not seen recently", people.filter(notSeenRecently).length, "no usable walk in 7 days"),
+    tile("Unnamed", people.filter((p) => personStatus(p) === "unnamed").length, "groups to name"),
+    tile("Devices online", `${onlineCount} / ${Object.keys(state.devices).length}`, "hallway units reporting"),
+  ].join("");
+}
+
+function filteredPeople() {
+  return state.people.filter((p) => {
+    if (state.peopleFilter === "unnamed" && personStatus(p) !== "unnamed") return false;
+    if (state.peopleFilter === "forming" && baselineFormed(p)) return false;
+    if (state.peopleFilter === "formed" && !baselineFormed(p)) return false;
+    if (state.peopleFilter === "stale" && !notSeenRecently(p)) return false;
+    if (!state.peopleSearch) return true;
+    return [personName(p), p.room, p.person_group_id, p.grouping_status, personStatus(p)]
+      .join(" ").toLowerCase().includes(state.peopleSearch);
+  });
+}
+
+function renderPeople() {
+  renderPeopleSummary();
+  const people = filteredPeople();
+  $("peopleCount").textContent = state.people.length
+    ? `${people.length} of ${state.people.length} shown` : "";
+  if (state.peopleError) {
+    $("peopleList").innerHTML = `<div class="empty"><h3>People could not be loaded</h3>
+      <p class="muted">${esc(state.peopleError)}</p>
+      <p class="muted">Check that the updated Firestore rules have been published.</p></div>`;
+    return;
+  }
+  if (!state.people.length) {
+    $("peopleList").innerHTML = `<div class="empty"><h3>No confirmed people yet</h3>
+      <p>On the hallway device, open the local <code>/people</code> page and confirm a suggested
+      group. After the next sync, that person will appear here for naming and baseline tracking.</p>
+      <p class="muted">Face pictures and face data stay on the device. Only the confirmed group id,
+      walking measures, and summary information sync to this dashboard.</p></div>`;
+    return;
+  }
+  if (!people.length) {
+    $("peopleList").innerHTML = `<p class="muted">No people match this search or filter.</p>`;
+    return;
+  }
+  $("peopleList").innerHTML = `<div class="scroll"><table class="people-table">
+    <thead><tr><th>Person</th><th>Status</th><th>Last usable walk</th><th>Baseline</th>
+      <th class="num">Recent speed</th><th class="num">Recent cadence</th>
+      <th class="num">Walks</th><th>Confidence</th></tr></thead>
+    <tbody>${people.map((p) => {
+      const b = baselineProgress(p), r = p.recent || {};
+      return `<tr data-person="${esc(p.person_group_id)}" class="${p.person_group_id === state.personId ? "sel" : ""}">
+        <td><b>${esc(personName(p))}</b>${p.room ? `<div class="muted">Room ${esc(p.room)}</div>` : ""}
+          <div class="muted small">${esc(p.person_group_id)}</div></td>
+        <td>${pill(personStatus(p) === "named" ? "ok" : "warning", personStatus(p))}
+          <div class="muted small">${esc(p.grouping_status || "grouping unknown")}</div></td>
+        <td>${p.last_usable_walk_at ? `${esc(when(p.last_usable_walk_at))}<div class="muted small">${esc(ago(p.last_usable_walk_at))}</div>` : "–"}</td>
+        <td>${baselineFormed(p) ? pill("ok", "formed") : pill("watch", "forming")}
+          <div class="muted small">${b.walks} of ${b.reqWalks} walks · ${b.days} of ${b.reqDays} days</div>
+          <div class="progress"><span style="width:${b.pct}%"></span></div></td>
+        <td class="num">${r.speed_mps_median != null ? `${num(r.speed_mps_median, 2, " m/s")}<div class="muted small">${esc(signed(r.speed_change_mps, 2, " m/s"))} vs baseline</div>` : "–"}</td>
+        <td class="num">${r.cadence_spm_median != null ? `${num(r.cadence_spm_median, 0)}<div class="muted small">${esc(signed(r.cadence_change_spm, 0))} vs baseline</div>` : "–"}</td>
+        <td class="num">${p.walk_count ?? "–"}<div class="muted small">${p.provisional_walk_count ?? 0} provisional</div></td>
+        <td>${esc(p.confidence || "unknown")}</td></tr>`;
+    }).join("")}</tbody></table></div>`;
+  $("peopleList").querySelectorAll("[data-person]").forEach((row) =>
+    row.onclick = () => selectPerson(row.dataset.person));
+}
+
+function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
+  const points = walks
+    .filter((w) => ["eligible", "provisional"].includes(walkState(w)) &&
+                   asNumber(w.metrics?.[metric]) != null && toDate(w.created_at))
+    .sort((a, b) => toDate(a.created_at) - toDate(b.created_at))
+    .map((w) => ({ w, x: toDate(w.created_at).getTime(), y: asNumber(w.metrics[metric]) }));
+  if (!points.length) {
+    return `<div class="chartcard"><h3>${esc(title)}</h3>
+      <p class="muted">No measured walks for this chart yet.</p></div>`;
+  }
+  const W = 640, H = 220, L = 54, R = 18, T = 18, B = 38;
+  let minX = Math.min(...points.map((p) => p.x)), maxX = Math.max(...points.map((p) => p.x));
+  if (minX === maxX) { minX -= 43200000; maxX += 43200000; }
+  const refs = [baseline?.median, baseline?.min, baseline?.max, recent]
+    .map(asNumber).filter((v) => v != null);
+  let minY = Math.min(...points.map((p) => p.y), ...refs);
+  let maxY = Math.max(...points.map((p) => p.y), ...refs);
+  const pad = Math.max((maxY - minY) * 0.15, metric === "gait_speed_mps" ? 0.05 : 3);
+  minY -= pad; maxY += pad;
+  const X = (v) => L + (v - minX) / (maxX - minX) * (W - L - R);
+  const Y = (v) => T + (maxY - v) / (maxY - minY) * (H - T - B);
+  const band = asNumber(baseline?.min) != null && asNumber(baseline?.max) != null
+    ? `<rect x="${L}" y="${Y(baseline.max)}" width="${W - L - R}"
+        height="${Math.max(1, Y(baseline.min) - Y(baseline.max))}" class="chart-band"></rect>` : "";
+  const median = asNumber(baseline?.median) != null
+    ? `<line x1="${L}" x2="${W - R}" y1="${Y(baseline.median)}" y2="${Y(baseline.median)}" class="chart-baseline"></line>` : "";
+  const recentLine = asNumber(recent) != null
+    ? `<line x1="${L}" x2="${W - R}" y1="${Y(recent)}" y2="${Y(recent)}" class="chart-recent"></line>` : "";
+  const dots = points.map(({ w, x, y }) => {
+    const provisional = walkState(w) === "provisional";
+    return `<circle cx="${X(x).toFixed(1)}" cy="${Y(y).toFixed(1)}" r="5"
+      class="${provisional ? "dot-provisional" : "dot-eligible"}">
+      <title>${esc(when(w.created_at))}: ${esc(num(y, digits, unit))}${provisional ? " (provisional)" : ""}</title></circle>`;
+  }).join("");
+  return `<div class="chartcard"><h3>${esc(title)}</h3>
+    <svg class="trendchart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)} trend">
+      ${band}${median}${recentLine}
+      <line x1="${L}" x2="${L}" y1="${T}" y2="${H - B}" class="chart-axis"></line>
+      <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" class="chart-axis"></line>
+      <text x="${L - 6}" y="${T + 4}" text-anchor="end">${esc(num(maxY, digits))}</text>
+      <text x="${L - 6}" y="${H - B}" text-anchor="end">${esc(num(minY, digits))}</text>
+      <text x="${L}" y="${H - 12}">${esc(new Date(minX).toLocaleDateString([], { day: "numeric", month: "short" }))}</text>
+      <text x="${W - R}" y="${H - 12}" text-anchor="end">${esc(new Date(maxX).toLocaleDateString([], { day: "numeric", month: "short" }))}</text>
+      ${dots}
+    </svg>
+    <div class="chartlegend muted">Filled: baseline-eligible · Hollow: provisional · Dashed: baseline median · Solid: recent median</div></div>`;
+}
+
+function renderPersonDetail() {
+  const p = state.people.find((x) => x.person_group_id === state.personId);
+  if (!state.personId) { $("personDetail").innerHTML = ""; return; }
+  if (!p) {
+    $("personDetail").innerHTML = `<section class="card"><button class="btn" id="backPeople">Back to People</button>
+      <p class="muted">Loading this person, or the group is no longer available.</p></section>`;
+    $("backPeople").onclick = () => selectPerson(null);
+    return;
+  }
+  const b = p.baseline || {}, r = p.recent || {}, progress = baselineProgress(p);
+  const summary = baselineFormed(p)
+    ? `Baseline formed from ${progress.walks} eligible walks across ${progress.days} days. ` +
+      `Recent speed is ${num(r.speed_mps_median, 2, " m/s")} (${signed(r.speed_change_mps, 2, " m/s")} from baseline), ` +
+      `and recent cadence is ${num(r.cadence_spm_median, 0, " steps/min")} (${signed(r.cadence_change_spm, 0)} from baseline).`
+    : `Baseline is still forming: ${progress.walks} of ${progress.reqWalks} eligible walks across ` +
+      `${progress.days} of ${progress.reqDays} days. Provisional walks are shown, but they do not move the baseline.`;
+  const walks = state.personWalks;
+  $("personDetail").innerHTML = `<section class="card person-detail">
+    <button class="btn" id="backPeople">Back to People</button>
+    <div class="row" style="margin-top:.8rem"><h2>${esc(personName(p))}</h2>
+      ${pill(personStatus(p) === "named" ? "ok" : "warning", personStatus(p))}
+      ${baselineFormed(p) ? pill("ok", "baseline formed") : pill("watch", "baseline forming")}
+      <span class="muted">${esc(p.grouping_status || "")} · confidence ${esc(p.confidence || "unknown")}</span></div>
+    <p>${esc(summary)}</p>
+    <p class="muted">Alerts are not enabled in this slice. ${baselineFormed(p)
+      ? "No sustained-change alert is being claimed from this page yet."
+      : "No alerts yet. Baselines are still forming."}</p>
+    <div class="tiles">
+      ${tile("Last usable walk", esc(p.last_usable_walk_at ? ago(p.last_usable_walk_at) : "never"), esc(when(p.last_usable_walk_at)))}
+      ${tile("Walks", p.walk_count ?? "–", `${p.usable_walk_count ?? 0} usable · ${p.provisional_walk_count ?? 0} provisional`)}
+      ${tile("Baseline speed", b.speed_mps_median != null ? num(b.speed_mps_median, 2, " m/s") : "forming", "")}
+      ${tile("Baseline cadence", b.cadence_spm_median != null ? num(b.cadence_spm_median, 0, " steps/min") : "forming", "")}
+      ${tile("Recent window", `${r.eligible_walks ?? 0} walks`, `${r.distinct_days ?? 0} days in ${r.window_days ?? 14} days`)}
+    </div>
+    <div class="grid2 charts">
+      ${chartSvg("Walking speed", " m/s", walks, "gait_speed_mps",
+        { median: b.speed_mps_median, min: b.speed_mps_min, max: b.speed_mps_max },
+        r.speed_mps_median, 2)}
+      ${chartSvg("Cadence", " steps/min", walks, "cadence_spm",
+        { median: b.cadence_spm_median, min: b.cadence_spm_min, max: b.cadence_spm_max },
+        r.cadence_spm_median, 0)}
+    </div>
+    <form id="personNameForm" class="nameform">
+      <h3>Name this group</h3>
+      <div class="controls">
+        <label>Display name <input id="personDisplayName" maxlength="100" value="${esc(p.display_name || "")}" placeholder="Resident name"></label>
+        <label>Room <input id="personRoom" maxlength="50" value="${esc(p.room || "")}" placeholder="Room"></label>
+        <button class="btn primary" type="submit">Save name and room</button>
+      </div>
+      <p class="muted small">Only name, room, and who edited them are saved from this page. Walking measures cannot be edited here.</p>
+    </form>
+    <h3>Walks</h3>
+    ${walks.length ? `<div class="scroll"><table class="person-walks">
+      <thead><tr><th>Recorded</th><th>Device</th><th>Result</th><th>Baseline</th>
+        <th class="num">Speed</th><th class="num">Cadence</th><th class="num">Quality</th><th class="num">Strides</th></tr></thead>
+      <tbody>${walks.map((w) => {
+        const s = w.summary || {}, m = w.metrics || {}, ws = walkState(w);
+        return `<tr data-walk="${esc(w._id)}" data-device="${esc(w.device_id || "")}">
+          <td>${esc(when(w.created_at))}</td><td>${esc(w.device_id || "")}</td>
+          <td>${pill(s.tone || "", s.tone || "?")} ${esc(s.headline || "")}</td>
+          <td>${pill(ws === "eligible" ? "ok" : ws === "provisional" ? "watch" : "", ws)}</td>
+          <td class="num">${m.gait_speed_mps != null ? num(m.gait_speed_mps, 2, " m/s") : ""}</td>
+          <td class="num">${m.cadence_spm != null ? num(m.cadence_spm, 0) : ""}</td>
+          <td class="num">${s.quality_score != null ? num(s.quality_score, 2) : ""}</td>
+          <td class="num">${s.strides_valid ?? m.n_strides_valid ?? ""}</td></tr>`;
+      }).join("")}</tbody></table></div>`
+    : `<p class="muted">No synced walks for this person yet.</p>`}
+  </section>`;
+  $("backPeople").onclick = () => selectPerson(null);
+  const form = $("personNameForm");
+  form.addEventListener("input", () => (state.personFormDirty = true));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const facilityId = p.facility_id || p._facilityId;
+    if (!facilityId) { toast("This person has no facility id, so the name cannot be saved.", true); return; }
+    const data = {
+      display_name: $("personDisplayName").value.trim(),
+      room: $("personRoom").value.trim(),
+      updated_at: serverTimestamp(),
+      updated_by: state.user.uid,
+    };
+    if (state.user.email) data.updated_by_email = state.user.email;
+    try {
+      await updateDoc(doc(db, "facilities", facilityId, "people", p.person_group_id), data);
+      state.personFormDirty = false;
+      toast("Name and room saved.");
+    } catch (err) { toast(`Not saved: ${err.message}`, true); }
+  });
+  $("personDetail").querySelectorAll("[data-walk]").forEach((row) => {
+    row.onclick = () => {
+      const deviceId = row.dataset.device;
+      if (!deviceId || !state.devices[deviceId]) {
+        toast("That walk's device is not available in the Walks view.", true);
+        return;
+      }
+      state.pendingWalkId = row.dataset.walk;
+      setView("walks");
+      if (state.deviceId === deviceId && state.walks.some((w) => w._id === row.dataset.walk)) {
+        state.pendingWalkId = null;
+        selectWalk(row.dataset.walk);
+      } else {
+        selectDevice(deviceId);
+      }
+    };
+  });
 }
 
 // ---------------------------------------------------------------- devices
@@ -175,6 +540,7 @@ function renderDevices() {
 function renderDevice() {
   const id = state.deviceId, d = id && state.devices[id];
   $("walksCard").hidden = !d; $("commandsCard").hidden = !d;
+  renderWalkDeviceOptions();
   if (!d) { $("device").innerHTML = ""; return; }
   const h = d.health || {}, q = d.queue || {}, r = d.recording || {}, on = online(d);
   const issues = h.issues || [];
@@ -244,9 +610,13 @@ function renderWalks() {
   $("walks").innerHTML = state.walks.map((w) => {
     const s = w.summary || {}, m = w.metrics || {};
     const deleting = del.all || del.ids.has(w._id);
+    const person = personForWalk(w), ws = walkState(w);
     return `<tr data-id="${esc(w._id)}" class="${w._id === state.walkId ? "sel" : ""} ${deleting ? "deleting" : ""}">
       <td style="white-space:nowrap">${esc(when(w.created_at))}</td>
+      <td>${person ? `<b>${esc(personName(person))}</b>${person.room ? `<div class="muted small">Room ${esc(person.room)}</div>` : ""}`
+                    : `<span class="muted">${w.person_group_id ? esc(w.person_group_id) : "Not grouped"}</span>`}</td>
       <td>${deleting ? pill("pending", "deleting") : pill(s.tone || "", s.tone || "?")} ${esc(s.headline || "")}</td>
+      <td>${pill(ws === "eligible" ? "ok" : ws === "provisional" ? "watch" : "", ws)}</td>
       <td class="num">${m.gait_speed_mps != null ? num(m.gait_speed_mps, 2, " m/s") : ""}</td>
       <td class="num">${m.cadence_spm != null ? num(m.cadence_spm, 0) : ""}</td>
       <td class="num">${s.quality_score != null ? num(s.quality_score, 2) : ""}</td>
@@ -303,7 +673,12 @@ function renderWalkDetail() {
       missing.map(([k, v]) => `<dt>${esc(k.replace(/_/g, " "))}</dt><dd class="muted">${esc(v)}</dd>`).join("") + `</dl>`;
   }
   h += `</div><div><h3 style="margin-top:0">Details</h3><dl>`;
+  const person = personForWalk(w);
   const facts = [
+    ["Person", person ? personName(person) : w.person_group_id || "Not grouped"],
+    ["Room", person?.room || ""],
+    ["Grouping", [w.grouping_status, w.grouping_reason].filter(Boolean).join(": ")],
+    ["Baseline state", walkState(w)],
     ["Length", dur(w.duration_s)], ["Trigger", w.trigger],
     ["View", s.view], ["Quality", s.quality_score != null ? num(s.quality_score, 2) + (s.low_confidence ? " (low confidence)" : "") : ""],
     ["Strides", m.n_strides_valid != null ? `${m.n_strides_valid} valid of ${m.n_strides_total}` : ""],
@@ -352,4 +727,6 @@ function renderCommands() {
 }
 
 // Keep "seen x min ago" and offline states current between updates.
-setInterval(() => { if (state.user && !$("app").hidden) { renderDevices(); renderDevice(); } }, 30000);
+setInterval(() => {
+  if (state.user && !$("app").hidden) { renderDevices(); renderDevice(); renderPeopleSummary(); }
+}, 30000);

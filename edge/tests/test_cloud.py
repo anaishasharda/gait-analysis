@@ -546,3 +546,147 @@ def test_concurrent_delete_waits_for_an_upload(cloud_agent):
     agent._upload(upload_job)                              # the upload then finds it gone
     assert not agent.spool.jobs("done")
     assert not any("/walks/" in k for k in firestore.docs)
+
+
+# --------------------------------------------------------------------------
+# staff-confirmed people dashboard
+# --------------------------------------------------------------------------
+def test_person_assignments_extend_one_group_and_reject_conflicts(tmp_path):
+    from gaitedge.person_groups import PersonAssignments
+
+    assignments = PersonAssignments(tmp_path)
+    group_id, created = assignments.confirm(["walk-1", "walk-2"])
+    assert created and group_id.startswith("grp_")
+    same_id, created = assignments.confirm(["walk-2", "walk-3"])
+    assert same_id == group_id and not created
+    assert assignments.assignment_for("walk-3")["person_group_id"] == group_id
+
+    other_id, _ = assignments.confirm(["walk-9"])
+    with pytest.raises(ValueError, match="different groups"):
+        assignments.confirm(["walk-3", "walk-9"])
+    assignments.remove_walks(["walk-1", "walk-2", "walk-3"])
+    assert assignments.assignment_for("walk-3") is None
+    assert assignments.assignment_for("walk-9")["person_group_id"] == other_id
+
+
+def _summary_walk(day, *, speed=1.0, cadence=100.0, eligible=True,
+                  provisional=False, measurement_hash="hash-1"):
+    return {
+        "_id": f"walk-{day}-{speed}-{eligible}-{provisional}",
+        "device_id": "test-device",
+        "created_at": f"2026-12-{day:02d}T09:00:00+00:00",
+        "created_at_local": f"2026-12-{day:02d}T09:00:00-0800",
+        "summary": {"is_walk": True, "baseline_eligible": eligible,
+                    "low_confidence": False, "strides_valid": 2 if provisional else 8},
+        "metrics": {"gait_speed_mps": speed, "cadence_spm": cadence},
+        "walk_zone": {"measurement_hash": measurement_hash,
+                      "baseline_min_strides": 4},
+        "baseline_eligible": eligible,
+        "provisional": provisional,
+    }
+
+
+def test_person_summary_baseline_freezes_and_provisional_walks_do_not_count():
+    from gaitedge.person_groups import person_summary
+
+    walks = [
+        _summary_walk(1, speed=1.00), _summary_walk(1, speed=1.02),
+        _summary_walk(2, speed=0.98), _summary_walk(2, speed=1.01),
+        _summary_walk(3, speed=0.99),
+        _summary_walk(4, speed=0.50, eligible=False, provisional=True),
+        _summary_walk(5, speed=0.90), _summary_walk(6, speed=0.91),
+        _summary_walk(7, speed=0.89), _summary_walk(8, speed=0.90),
+    ]
+    summary = person_summary("pilot-1", "grp_test", walks,
+                             now=datetime(2026, 12, 9, tzinfo=timezone.utc))
+    assert summary["walk_count"] == 10
+    assert summary["usable_walk_count"] == 9
+    assert summary["provisional_walk_count"] == 1
+    assert summary["baseline"]["status"] == "formed"
+    assert summary["baseline"]["eligible_walks"] == 5
+    assert summary["baseline"]["distinct_days"] == 3
+    assert summary["baseline"]["speed_mps_median"] == 1.0
+    assert summary["recent"]["eligible_walks"] == 4
+    assert summary["recent"]["speed_mps_median"] == 0.9
+    assert summary["recent"]["speed_change_mps"] == -0.1
+    assert summary["confidence"] == "high"
+
+
+def test_person_summary_baseline_forming_restarts_on_measurement_change():
+    from gaitedge.person_groups import person_summary
+
+    walks = [_summary_walk(1), _summary_walk(2), _summary_walk(3),
+             _summary_walk(4, measurement_hash="hash-2")]
+    summary = person_summary("pilot-1", "grp_test", walks)
+    assert summary["baseline"]["status"] == "forming"
+    assert summary["baseline"]["eligible_walks"] == 1
+    assert summary["baseline"]["measurement_hash"] == "hash-2"
+    assert summary["recent"]["speed_mps_median"] is None
+
+
+def test_confirmed_group_syncs_person_summary_without_biometrics(cloud_agent):
+    agent, firestore, _ = cloud_agent
+    jobs = []
+    for day in (1, 2):
+        job = _analysed_job(agent)
+        result = json.loads((job.dir / "result.json").read_text())
+        result["summary"]["baseline_eligible"] = True
+        (job.dir / "result.json").write_text(json.dumps(result))
+        job.data["created_at"] = f"2026-12-{day:02d}T09:00:00-0800"
+        job.data["summary"] = result["summary"]
+        job.save()
+        jobs.append(job)
+    while agent.spool.jobs("upload"):
+        agent._upload(agent.spool.next("upload"))
+    assert not any("/people/" in path for path in firestore.docs)
+
+    confirmed = agent.confirm_person_group([job.id for job in jobs])
+    group_id = confirmed["person_group_id"]
+    assert confirmed["queued"] == 2
+    while agent.spool.jobs("upload"):
+        agent._upload(agent.spool.next("upload"))
+
+    for job in jobs:
+        doc = firestore.docs[f"devices/test-device/walks/{job.id}"]
+        assert doc["facility_id"] == "pilot-1"
+        assert doc["person_group_id"] == group_id
+        assert doc["grouping_status"] == "confirmed"
+        assert doc["baseline_eligible"] is True
+        assert "identity" not in doc
+    person_path = f"facilities/pilot-1/people/{group_id}"
+    person = firestore.docs[person_path]
+    assert person["walk_count"] == 2
+    assert person["usable_walk_count"] == 2
+    assert person["baseline"]["status"] == "forming"
+    assert person["baseline"]["eligible_walks"] == 2
+    assert "identity" not in person and "faces" not in person
+
+    # Staff naming survives the next device summary rebuild.
+    firestore.docs[person_path].update(display_name="Test Resident", room="12")
+    agent.cloud.sync_people()
+    assert firestore.docs[person_path]["display_name"] == "Test Resident"
+    assert firestore.docs[person_path]["status"] == "named"
+
+    agent.delete_walk(jobs[0].id)
+    assert agent.cloud.process_deletions() == 1
+    assert firestore.docs[person_path]["walk_count"] == 1
+    agent.delete_walk(jobs[1].id)
+    assert agent.cloud.process_deletions() == 1
+    assert person_path not in firestore.docs
+
+
+def test_dashboard_declares_collection_group_index_for_person_walks():
+    from pathlib import Path
+
+    indexes_path = (Path(__file__).resolve().parents[2] / "dashboard" /
+                    "firestore.indexes.json")
+    config = json.loads(indexes_path.read_text())
+    override = next(
+        item for item in config["fieldOverrides"]
+        if item["collectionGroup"] == "walks"
+        and item["fieldPath"] == "person_group_id"
+    )
+    scopes = {(item.get("order"), item["queryScope"])
+              for item in override["indexes"] if "order" in item}
+    assert ("ASCENDING", "COLLECTION_GROUP") in scopes
+    assert ("ASCENDING", "COLLECTION") in scopes

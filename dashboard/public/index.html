@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="robots" content="noindex,nofollow">
-  <title>Gait devices</title>
+  <title>CadenceCare</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="top">
-    <div class="brand">Gait devices</div>
+    <div class="brand">CadenceCare</div>
     <div id="who" class="muted"></div>
     <button id="signOut" class="btn ghost" hidden>Sign out</button>
   </header>
@@ -18,7 +18,7 @@
     <!-- signed out -->
     <section id="login" class="card narrow" hidden>
       <h1>Sign in</h1>
-      <p class="muted">Staff accounts only. Recordings of residents are shown after sign-in.</p>
+      <p class="muted">Staff accounts only. Resident walking information is shown after sign-in.</p>
       <form id="loginForm">
         <label>Email <input id="email" type="email" autocomplete="username" required></label>
         <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
@@ -39,32 +39,72 @@
 
     <!-- the dashboard -->
     <section id="app" hidden>
-      <div id="devices" class="devices"></div>
-      <div id="device"></div>
-      <div id="walkDetail"></div>
-      <section class="card" id="walksCard" hidden>
-        <div class="row">
-          <h2>Walks</h2>
-          <span id="walkCount" class="muted"></span>
-        </div>
-        <div class="scroll">
-          <table>
-            <thead><tr><th>Recorded</th><th>Result</th><th class="num">Speed</th>
-              <th class="num">Cadence</th><th class="num">Quality</th><th class="num">Strides</th>
-              <th class="num">Length</th><th>Video</th></tr></thead>
-            <tbody id="walks"></tbody>
-          </table>
-        </div>
-        <p id="noWalks" class="muted" hidden>No walks from this device yet.</p>
+      <nav class="mainnav" aria-label="Dashboard">
+        <button class="btn navbtn" type="button" data-view="people">People</button>
+        <button class="btn navbtn" type="button" data-view="walks">Walks</button>
+        <button class="btn navbtn" type="button" data-view="devices">Devices</button>
+      </nav>
+
+      <section id="peopleView">
+        <div id="peopleSummary" class="tiles summarytiles"></div>
+        <section class="card">
+          <div class="row">
+            <h2>People</h2>
+            <span id="peopleCount" class="muted"></span>
+          </div>
+          <div class="controls">
+            <label>Search
+              <input id="peopleSearch" type="search" placeholder="Name, room, or group">
+            </label>
+            <label>Show
+              <select id="peopleFilter">
+                <option value="all">Everyone</option>
+                <option value="unnamed">Unnamed groups</option>
+                <option value="forming">Baseline forming</option>
+                <option value="formed">Baseline formed</option>
+                <option value="stale">Not seen recently</option>
+              </select>
+            </label>
+          </div>
+          <div id="peopleList"></div>
+        </section>
+        <div id="personDetail"></div>
       </section>
-      <section class="card" id="commandsCard" hidden>
-        <h2>Recent actions</h2>
-        <div class="scroll">
-          <table>
-            <thead><tr><th>Requested</th><th>Action</th><th>By</th><th>Status</th><th>Result</th></tr></thead>
-            <tbody id="commands"></tbody>
-          </table>
-        </div>
+
+      <section id="walksView" hidden>
+        <section class="card" id="walksCard" hidden>
+          <div class="row">
+            <h2>Walks</h2>
+            <span id="walkCount" class="muted"></span>
+            <label class="devicepick">Device
+              <select id="walkDevice"></select>
+            </label>
+          </div>
+          <div class="scroll">
+            <table>
+              <thead><tr><th>Recorded</th><th>Person</th><th>Result</th><th>Baseline</th>
+                <th class="num">Speed</th><th class="num">Cadence</th><th class="num">Quality</th>
+                <th class="num">Strides</th><th class="num">Length</th><th>Video</th></tr></thead>
+              <tbody id="walks"></tbody>
+            </table>
+          </div>
+          <p id="noWalks" class="muted" hidden>No walks from this device yet.</p>
+        </section>
+        <div id="walkDetail"></div>
+      </section>
+
+      <section id="devicesView" hidden>
+        <div id="devices" class="devices"></div>
+        <div id="device"></div>
+        <section class="card" id="commandsCard" hidden>
+          <h2>Recent actions</h2>
+          <div class="scroll">
+            <table>
+              <thead><tr><th>Requested</th><th>Action</th><th>By</th><th>Status</th><th>Result</th></tr></thead>
+              <tbody id="commands"></tbody>
+            </table>
+          </div>
+        </section>
       </section>
     </section>
   </main>

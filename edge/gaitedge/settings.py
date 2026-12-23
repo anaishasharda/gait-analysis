@@ -157,6 +157,9 @@ DEFAULTS: dict[str, Any] = {
     # videos), for the remote dashboard in dashboard/. See cloud.py.
     "cloud": {
         "enabled": False,
+        # Dashboard people are grouped under one facility. Devices in the
+        # same home must use the same id; different homes must not share one.
+        "facility_id": "pilot-1",
         # Firebase console > Project settings > Service accounts > Generate
         # new private key. Keep it readable only by root and gaitedge.
         "service_account_file": "/etc/gaitedge/firebase-service-account.json",
@@ -302,6 +305,11 @@ def _validate(data: dict) -> None:
         except (TypeError, ValueError):
             problems.append("health.no_motion_alert_s must be a number or empty")
     cloud = data.get("cloud") or {}
+    facility_id = str(cloud.get("facility_id") or "")
+    if not facility_id or any(c not in
+                              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+                              for c in facility_id):
+        problems.append("cloud.facility_id must use only letters, numbers, - and _")
     if cloud.get("enabled"):
         if not cloud.get("service_account_file"):
             problems.append("cloud.service_account_file is required when cloud is enabled")

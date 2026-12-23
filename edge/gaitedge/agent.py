@@ -44,6 +44,7 @@ from .spool import Job, Spool
 from .trigger import make_trigger
 from .uploader import UploadError, Uploader, next_retry_delay
 from .cloud import CloudError
+from .person_groups import PersonAssignments
 from .remote import CommandRunner, shared_log_buffer
 
 log = logging.getLogger("gaitedge")
@@ -55,6 +56,7 @@ class Agent:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.spool = Spool(settings.root / "spool")
+        self.person_assignments = PersonAssignments(settings.root)
         self.uploader = Uploader(settings)
         #: Held while a job is moved, uploaded or deleted, so a deletion never
         #: races an upload or the worker picking the same job.
@@ -179,6 +181,7 @@ class Agent:
         people_get, people_prefix = people_page.routes(self)
         get_routes.update(walks_get)
         post_routes.update(walks_page.post_routes(self))
+        post_routes.update(people_page.post_routes(self))
         get_routes.update(people_get)
         walks_prefix.update(people_prefix)
         try:
@@ -667,6 +670,52 @@ class Agent:
             raise RuntimeError("the device is busy uploading; try again in a minute")
         return self._job_lock
 
+    def confirm_person_group(self, job_ids) -> dict:
+        """Confirm a suggested local group for the staff dashboard.
+
+        The caller supplies walk ids from the local people page. This does
+        not decide who is who: it records the human confirmation and queues
+        already-synced walks to sync again with the pseudonymous group id.
+        """
+        if not isinstance(job_ids, (list, tuple)) or not job_ids:
+            raise ValueError("no walk ids given")
+        ids = []
+        for job_id in job_ids:
+            if not isinstance(job_id, str) or not job_id or "/" in job_id \
+                    or "\\" in job_id or job_id.startswith("."):
+                raise ValueError("not a walk id")
+            if job_id not in ids:
+                ids.append(job_id)
+        lock = self._locked()
+        try:
+            for job_id in ids:
+                job = self._find_job(job_id)
+                if job is None or not (job.dir / "result.json").is_file():
+                    raise LookupError(f"walk {job_id} is not an analysed walk on this device")
+            group_id, created = self.person_assignments.confirm(ids)
+            queued = 0
+            if self.cloud is not None:
+                for job_id in ids:
+                    job = self._find_job(job_id)
+                    if job is None or job.state != "done":
+                        continue
+                    if job.data.get("processed_on") != "device":
+                        continue
+                    cloud = dict(job.data.get("cloud") or {})
+                    if cloud.pop("synced_at", None) is not None:
+                        job.data["cloud"] = cloud
+                        job.data["next_attempt_at"] = 0
+                        job.save()
+                    self.spool.move(job, "upload", "queued to sync confirmed person group")
+                    queued += 1
+        finally:
+            lock.release()
+        log.info("person group %s confirmed for %d walk(s); %d queued to resync",
+                 group_id, len(ids), queued)
+        return {"person_group_id": group_id, "created": created,
+                "walks": len(ids), "queued": queued,
+                "cloud_enabled": self.cloud is not None}
+
     def delete_walk(self, job_id: str) -> str:
         """Delete one walk here and, when the cloud is on, there too."""
         if not job_id or "/" in job_id or "\\" in job_id or job_id.startswith("."):
@@ -693,6 +742,7 @@ class Agent:
         self._disk_cache = None
         if job is None and self.cloud is None:
             raise LookupError("no such walk on this device")
+        self.person_assignments.remove_walks([job_id])
         where = "on the device" if job is not None else "(not on the device)"
         return (f"deleted {where}" + ("; cloud copy is being deleted"
                                       if self.cloud is not None else ""))
@@ -749,6 +799,7 @@ class Agent:
                     removed += 1
             skipped = len(self.spool.jobs("recording")) + len(self.spool.jobs("processing"))
             self.discarded.clear()
+            self.person_assignments.clear()
             if self.cloud is not None:
                 self.cloud.queue_deletion(None, everything=True)
         finally:

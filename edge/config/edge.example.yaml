@@ -90,6 +90,7 @@ health:
 # Setup steps: dashboard/README.md. Test with `gaitedge cloud-check`.
 cloud:
   enabled: false
+  facility_id: pilot-1        # same id for devices in one home; different per home
   service_account_file: /etc/gaitedge/firebase-service-account.json
   upload_video: true          # annotated replay (outside the walking area blacked out)
   status_s: 60                # dashboard status refresh

@@ -1,15 +1,18 @@
-# Gait devices dashboard
+# CadenceCare dashboard
 
-A static web page, hosted on Firebase Hosting, for watching and managing the
-Pis remotely:
+A static web page for care staff and installers. It opens on **People**, with
+**Walks** and **Devices** as secondary views:
 
-- **status** of every device: health, recording state, queue, disk, CPU
-  temperature, last walk, and anything wrong;
-- **walks** with their results, measures, recording feedback and the
-  annotated replay video;
-- **actions**: pause or resume recording, restart the service, fetch recent
-  logs, retry uploads, send walks recorded before the cloud was set up,
-  delete one walk, and clear all walks.
+- **people**: confirmed person groups, naming and room, last usable walk,
+  baseline-forming progress, recent speed/cadence, and per-person trend dots;
+- **walks** with their person, baseline/provisional state, results, measures,
+  recording feedback and the annotated replay video;
+- **devices**: health, recording state, queue, disk, CPU temperature, last
+  walk, anything wrong, and actions such as pause/resume, restart, logs,
+  retry uploads, send older walks, delete one walk, and clear all walks.
+
+Slice 1 does not include an alerts workflow. The dashboard says plainly when
+baselines are still forming and does not invent a decline alert.
 
 The Pi writes its status and walks to Firestore, and uploads replay videos to
 Cloudinary. The page asks a Pi to do something by adding a *command*. The Pi
@@ -26,8 +29,10 @@ old request doesn't fire unexpectedly.
 | Sent | Not sent |
 |---|---|
 | Results: summary, measures, flags, recording feedback | The raw recording |
-| The annotated replay, with everything outside the walking area blacked out | Face data and body-proportion signatures |
-| Device status and health | The gait event list, analysis logs (unless you press "Get recent logs") |
+| Confirmed pseudonymous person-group id and person summary | Face pictures, face embeddings, and body-proportion signatures |
+| Staff-entered display name and room | Unconfirmed local grouping suggestions |
+| The annotated replay, with everything outside the walking area blacked out | The gait event list, analysis logs (unless you press "Get recent logs") |
+| Device status and health |  |
 
 Each replay gets an unguessable name in Cloudinary. A Cloudinary link still
 works for anyone who has it, so don't share links outside the team. Firestore
@@ -88,6 +93,7 @@ device:
 
 cloud:
   enabled: true
+  facility_id: pilot-1     # stable id for this facility; same on its devices
   service_account_file: /etc/gaitedge/firebase-service-account.json
   cloudinary:
     cloud_name: your-cloud-name
@@ -107,6 +113,12 @@ sudo systemctl restart gaitedge
 `cloud-check` should print three `[ok ]` lines. To send walks recorded before
 the cloud was set up, press **Send older walks** on the dashboard.
 
+People do not appear from face matching in the cloud. First confirm a
+suggested group on the device's local People page (`http://localhost:8080/people`
+when using the local preview). After sync, the confirmed pseudonymous group
+appears under **People** as an unnamed group, where staff can add a display
+name and room. Face pictures and face data remain on the device.
+
 ### 5. Publish the security rules
 
 The rules live in Firebase whichever service hosts the page. **Publish them
@@ -124,7 +136,7 @@ npm install -g firebase-tools
 firebase login
 cd dashboard
 firebase use --add                          # pick your project
-firebase deploy --only firestore:rules
+firebase deploy --only firestore:rules,firestore:indexes
 ```
 
 ### 6. Publish the page on Vercel
@@ -188,9 +200,33 @@ from `dashboard/`. `firebase.json` runs `build.mjs` first.
 Firestore may show a link to create an index the first time walks load. If
 it does, open the link and wait a minute.
 
+When updating an existing deployment for Slice 1, do all three of these:
+
+1. **Republish `firestore.rules`** in Firebase, as in step 5. The People page
+   needs collection-group read access, and staff naming needs the limited
+   person-update rule.
+2. **Deploy `firestore.indexes.json`** with
+   `firebase deploy --only firestore:indexes`, or create the index from the
+   link Firestore shows if the person page reports that one is required.
+   Person detail reads walks by `person_group_id` across devices, which needs
+   a collection-group index.
+3. **Redeploy the dashboard** on Vercel or Firebase Hosting, as in step 6.
+   Republishing rules alone does not update the page, and redeploying the page
+   alone does not grant People access.
+
 ## Using it
 
-- The **device cards** at the top show each Pi. A Pi is marked **offline** if
+- **People** is the home page. Search or filter by unnamed, baseline forming,
+  baseline formed, or not seen recently. Open a person to see speed and
+  cadence trend dots, baseline state, walks, and the name/room form. Filled
+  dots are baseline-eligible walks; hollow dots are provisional and do not
+  move the baseline.
+- Staff can edit only display name and room from the browser. They cannot
+  create/delete people or edit walking measures, baselines, or summaries.
+- **Walks** keeps the walk table and detail view, with Person and
+  Baseline/provisional columns. Choose the device at the top of that view.
+- **Devices** keeps the installer/admin view and recent actions.
+- The **device cards** show each Pi. A Pi is marked **offline** if
   it hasn't reported for 5 minutes, which you can change with
   the `OFFLINE_AFTER_S` variable.
 - **Pause recording** stops new recordings, while walks already recorded are
@@ -208,6 +244,12 @@ The same delete, clear and pause controls are on the Pi's own walks page
 
 ## Not covered
 
+- **Alerts workflow** is not in Slice 1: no acknowledgement, resolution,
+  notes, or sustained-change alerting yet.
+- **Grouping correction** is not in Slice 1: no merge, split, move-walk, or
+  visitor marking in the cloud dashboard. Confirm groups locally first.
+- **Facility/role hardening** is not in Slice 1. Approved staff can read the
+  pilot data; do not treat this as multi-facility access control.
 - **Settings, calibration and software updates** can't be changed from the
   dashboard. Use SSH for those (see `edge/README.md`, "Health checks,
   heartbeat and remote access").

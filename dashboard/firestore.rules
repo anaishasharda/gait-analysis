@@ -5,8 +5,11 @@ rules_version = '2';
 // * Only signed-in accounts listed in the `staff` collection (document id =
 //   the account's uid, added by hand in the Firebase console) can read
 //   anything.
-// * Nobody writes device status or walk records from the browser: the Pi
-//   writes them with its service-account key, which bypasses these rules.
+// * Nobody writes device status, walk records, person summaries, or walking
+//   measures from the browser: the Pi writes them with its service-account
+//   key, which bypasses these rules.
+// * Staff may update only a person's display name and room, plus edit
+//   attribution. They cannot create or delete people from the browser.
 // * Staff may only *request* actions, by creating a command from the fixed
 //   list below. The Pi runs it and records the outcome. Keep this list in
 //   step with ACTIONS in edge/gaitedge/remote.py.
@@ -39,9 +42,47 @@ service cloud.firestore {
                 && data.walk_ids.size() <= 500));
     }
 
+    function validPersonNaming() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return changed.hasOnly(['display_name', 'room', 'updated_at',
+                              'updated_by', 'updated_by_email'])
+        && request.resource.data.display_name is string
+        && request.resource.data.display_name.size() <= 100
+        && request.resource.data.room is string
+        && request.resource.data.room.size() <= 50
+        && request.resource.data.updated_at == request.time
+        && request.resource.data.updated_by == request.auth.uid
+        && (!('updated_by_email' in request.resource.data)
+            || request.resource.data.updated_by_email == request.auth.token.email);
+    }
+
     match /staff/{uid} {
       // An account may check whether it is approved; only the console adds staff.
       allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /facilities/{facilityId} {
+      allow read: if isStaff();
+      allow write: if false;
+
+      match /people/{personId} {
+        allow read: if isStaff();
+        allow update: if isStaff() && validPersonNaming();
+        allow create, delete: if false;
+      }
+    }
+
+    // Collection-group reads used by the People page and person walk list.
+    // The update rule is the same naming-only rule as the facility path.
+    match /{path=**}/people/{personId} {
+      allow read: if isStaff();
+      allow update: if isStaff() && validPersonNaming();
+      allow create, delete: if false;
+    }
+
+    match /{path=**}/walks/{walkId} {
+      allow read: if isStaff();
       allow write: if false;
     }
 
