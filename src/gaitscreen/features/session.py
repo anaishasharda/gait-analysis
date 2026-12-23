@@ -281,6 +281,12 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
                 f"only {walk_zone['included_strides']} strides fell inside "
                 f"the floor rectangle; at least {walk_zone['min_strides']} "
                 "are needed, so gait metrics are withheld")
+        elif walk_zone.get("included_strides", 0) < walk_zone.get(
+                "baseline_min_strides", 4):
+            notes.append(
+                f"only {walk_zone['included_strides']} strides fell inside "
+                "the floor rectangle; metrics are reported provisionally "
+                "but this walk is not baseline-eligible")
     summary = cycles_module.summarise(all_cycles)
     camera_side = next((p.camera_side for p in passes if p.camera_side), None)
 

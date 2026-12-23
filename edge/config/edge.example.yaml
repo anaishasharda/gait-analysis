@@ -67,6 +67,11 @@ preview:
   allow_remote_changes: false # calibration (/calibrate) only from the device itself
 
 analysis_overrides: {}
+# Example stride thresholds for a short hallway:
+# analysis_overrides:
+#   features:
+#     min_cycles_for_measurement: 2  # report provisional metrics
+#     min_cycles_for_session: 4      # baseline/trend eligibility
 
 health:
   heartbeat_s: 300            # status for the server/watcher; missed beats = offline alert

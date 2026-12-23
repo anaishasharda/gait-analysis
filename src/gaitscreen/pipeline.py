@@ -350,11 +350,13 @@ def _analyse_once(extraction: Extraction, cfg: Config, *, declared_device=None):
     # attempted. They run before flagging so a hallucinated body can be
     # rejected before any metric is compared with a threshold or baseline.
     recording = diagnose(extraction, analysis, cfg)
-    if (analysis.walk_zone or {}).get("withheld"):
+    walk_zone = analysis.walk_zone or {}
+    if walk_zone.get("enabled") and walk_zone.get("included_strides", 0) < walk_zone.get(
+            "baseline_min_strides", 4):
         quality.baseline_eligible = False
         quality.baseline_ineligible_reason = (
-            f"only {analysis.walk_zone['included_strides']} strides inside "
-            f"the walk zone; {analysis.walk_zone['min_strides']} needed")
+            f"only {walk_zone['included_strides']} strides inside "
+            f"the walk zone; {walk_zone.get('baseline_min_strides', 4)} needed")
     if (analysis.walk_zone or {}).get("low_confidence"):
         quality.low_confidence = True
         quality.low_confidence_reason = "walk_zone_ankle_fallback"

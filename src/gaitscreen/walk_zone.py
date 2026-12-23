@@ -114,7 +114,9 @@ def apply_walk_zone(series: PixelSeries, events: list[GaitEvent],
             cycle.exclusion_reason = reason
             excluded[reason] += 1
 
-    min_strides = int(cfg.get("features.min_cycles_for_session", 4))
+    min_strides = max(1, int(cfg.get("features.min_cycles_for_measurement", 2)))
+    baseline_min_strides = max(
+        min_strides, int(cfg.get("features.min_cycles_for_session", 4)))
     withheld = included < min_strides
     fallback_frac = (ankle_fallback_included / included) if included else 0.0
     camera_view = dict(getattr(extraction, "camera_view", None) or {})
@@ -139,6 +141,7 @@ def apply_walk_zone(series: PixelSeries, events: list[GaitEvent],
         "low_confidence": bool(included and fallback_frac > 0.5),
         "withheld": bool(withheld),
         "min_strides": min_strides,
+        "baseline_min_strides": baseline_min_strides,
         "validated": bool(getattr(floor, "validated_at", None)),
     }
     if excluded:

@@ -196,6 +196,10 @@ features:
   # Stride-time CV is unstable below this many strides; reported as null +
   # low-confidence rather than as a misleadingly precise number.
   min_strides_for_cv: 10
+  # Two valid strides are enough to report provisional speed/cadence and run
+  # identity/dashboard flow. Four are still required before a walk can move
+  # a personal baseline or trend.
+  min_cycles_for_measurement: 2
   min_cycles_for_session: 4
   angle_curve_points: 101 # 0-100% of cycle, 1% steps
   # No frontal camera in this setup, so lateral trunk sway is unavailable.

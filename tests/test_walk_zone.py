@@ -92,11 +92,34 @@ def test_all_footfalls_inside_are_included(cfg):
     assert report["withheld"] is False
 
 
-def test_too_few_included_strides_withholds(cfg):
+def test_two_included_strides_report_but_do_not_move_baseline(cfg):
     cycles = _cycles(2)
     series, events = _series_and_events(_footfalls(cycles))
     report = apply_walk_zone(series, events, cycles, _extraction(_floor()), cfg)
     assert report["included_strides"] == 2
+    assert report["withheld"] is False
+    assert report["min_strides"] == 2
+    assert report["baseline_min_strides"] == 4
+
+
+def test_stride_thresholds_are_configurable(cfg):
+    cfg = cfg.with_overrides({"features": {
+        "min_cycles_for_measurement": 3,
+        "min_cycles_for_session": 5,
+    }})
+    cycles = _cycles(2)
+    series, events = _series_and_events(_footfalls(cycles))
+    report = apply_walk_zone(series, events, cycles, _extraction(_floor()), cfg)
+    assert report["withheld"] is True
+    assert report["min_strides"] == 3
+    assert report["baseline_min_strides"] == 5
+
+
+def test_one_included_stride_withholds(cfg):
+    cycles = _cycles(1)
+    series, events = _series_and_events(_footfalls(cycles))
+    report = apply_walk_zone(series, events, cycles, _extraction(_floor()), cfg)
+    assert report["included_strides"] == 1
     assert report["withheld"] is True
 
 
