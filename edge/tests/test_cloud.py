@@ -570,14 +570,16 @@ def test_person_assignments_extend_one_group_and_reject_conflicts(tmp_path):
 
 
 def _summary_walk(day, *, speed=1.0, cadence=100.0, eligible=True,
-                  provisional=False, measurement_hash="hash-1"):
+                  provisional=False, measurement_hash="hash-1", strides=None,
+                  suffix=""):
     return {
-        "_id": f"walk-{day}-{speed}-{eligible}-{provisional}",
+        "_id": f"walk-{day}-{speed}-{eligible}-{provisional}-{suffix}",
         "device_id": "test-device",
         "created_at": f"2026-12-{day:02d}T09:00:00+00:00",
         "created_at_local": f"2026-12-{day:02d}T09:00:00-0800",
         "summary": {"is_walk": True, "baseline_eligible": eligible,
-                    "low_confidence": False, "strides_valid": 2 if provisional else 8},
+                    "low_confidence": False,
+                    "strides_valid": strides if strides is not None else (2 if provisional else 8)},
         "metrics": {"gait_speed_mps": speed, "cadence_spm": cadence},
         "walk_zone": {"measurement_hash": measurement_hash,
                       "baseline_min_strides": 4},
@@ -598,25 +600,25 @@ def test_person_summary_baseline_freezes_and_provisional_walks_do_not_count():
         _summary_walk(7, speed=0.89), _summary_walk(8, speed=0.90),
     ]
     summary = person_summary("pilot-1", "grp_test", walks,
-                             now=datetime(2026, 12, 9, tzinfo=timezone.utc))
+                             now=datetime(2026, 12, 9, 12, tzinfo=timezone.utc))
     assert summary["walk_count"] == 10
     assert summary["usable_walk_count"] == 9
     assert summary["provisional_walk_count"] == 1
     assert summary["baseline"]["status"] == "formed"
     assert summary["baseline"]["eligible_walks"] == 5
     assert summary["baseline"]["distinct_days"] == 3
-    assert summary["baseline"]["speed_mps_median"] == 1.0
+    assert summary["baseline"]["speed_mps_median"] == 0.995
     assert summary["recent"]["eligible_walks"] == 4
     assert summary["recent"]["speed_mps_median"] == 0.9
-    assert summary["recent"]["speed_change_mps"] == -0.1
+    assert summary["recent"]["speed_change_mps"] == -0.095
     assert summary["confidence"] == "high"
 
 
 def test_person_summary_baseline_forming_restarts_on_measurement_change():
     from gaitedge.person_groups import person_summary
 
-    walks = [_summary_walk(1), _summary_walk(2), _summary_walk(3),
-             _summary_walk(4, measurement_hash="hash-2")]
+    walks = [_summary_walk(1), _summary_walk(2),
+             _summary_walk(3, measurement_hash="hash-2")]
     summary = person_summary("pilot-1", "grp_test", walks)
     assert summary["baseline"]["status"] == "forming"
     assert summary["baseline"]["eligible_walks"] == 1
@@ -722,3 +724,44 @@ def test_local_name_room_syncs_and_newer_dashboard_correction_wins(cloud_agent):
     assert firestore.docs[person_path]["display_name"] == "Vishal Sharda"
     assert firestore.docs[person_path]["room"] == "Home"
     assert firestore.docs[person_path]["naming_source"] == "dashboard"
+
+
+def test_person_summary_pools_two_stride_walks_by_day():
+    from gaitedge.person_groups import person_summary
+
+    walks = []
+    for day, speed in ((1, 0.82), (2, 0.80), (3, 0.84)):
+        for i in range(3):
+            walks.append(_summary_walk(
+                day, speed=speed, eligible=False, provisional=True,
+                strides=2, suffix=str(i)))
+    summary = person_summary("pilot-1", "grp_test", walks,
+                             now=datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
+    assert summary["baseline"]["status"] == "formed"
+    assert summary["baseline"]["contributing_days"] == 3
+    assert summary["baseline"]["total_strides"] == 18
+    assert summary["baseline"]["speed_mps_median"] == 0.82
+
+    one_walk = person_summary("pilot-1", "grp_test", walks[:1])
+    assert one_walk["baseline"]["status"] == "forming"
+    assert one_walk["baseline"]["contributing_days"] == 0
+
+
+def test_person_summary_baseline_waits_until_day_ends():
+    from gaitedge.person_groups import person_summary
+
+    walks = []
+    for day in (1, 2, 3):
+        for i in range(3):
+            walks.append(_summary_walk(day, eligible=False, provisional=True,
+                                       strides=2, suffix=str(i)))
+    same_day = person_summary(
+        "pilot-1", "grp_test", walks,
+        now=datetime(2026, 12, 4, 3, tzinfo=timezone.utc))  # Dec 3 evening PT
+    assert same_day["baseline"]["status"] == "forming"
+    assert same_day["baseline"]["contributing_days"] == 2
+    next_day = person_summary(
+        "pilot-1", "grp_test", walks,
+        now=datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
+    assert next_day["baseline"]["status"] == "formed"
+    assert next_day["baseline"]["contributing_days"] == 3

@@ -94,11 +94,11 @@ function notSeenRecently(p) {
 }
 function baselineProgress(p) {
   const b = p?.baseline || {};
-  const walks = b.eligible_walks ?? 0, reqWalks = b.required_walks ?? 5;
-  const days = b.distinct_days ?? 0, reqDays = b.required_days ?? 3;
-  return { walks, reqWalks, days, reqDays,
-    pct: Math.min(100, Math.round(100 * Math.min(
-      reqWalks ? walks / reqWalks : 1, reqDays ? days / reqDays : 1))) };
+  const days = b.contributing_days ?? b.distinct_days ?? 0;
+  const reqDays = b.required_days ?? 3;
+  return { days, reqDays, strides: b.total_strides ?? 0,
+    reqStridesPerDay: b.required_strides_per_day ?? 6,
+    pct: Math.min(100, Math.round(100 * (reqDays ? days / reqDays : 1))) };
 }
 function personAttention(p) {
   const b = baselineProgress(p), r = p.recent || {};
@@ -113,11 +113,11 @@ function personAttention(p) {
   }
   if (!baselineFormed(p)) {
     return { priority: 3, label: "Baseline forming", tone: "watch",
-      why: `Keep collecting: ${b.walks} of ${b.reqWalks} eligible walks, ${b.days} of ${b.reqDays} days.` };
+      why: `Keep collecting: ${b.days} of ${b.reqDays} good days. A good day pools ${b.reqStridesPerDay} strides across walks.` };
   }
   if (r.speed_mps_median == null && r.cadence_spm_median == null) {
     return { priority: 4, label: "Collecting recent walks", tone: "watch",
-      why: `Baseline formed. Recent window has ${r.eligible_walks ?? 0} eligible walks across ${r.distinct_days ?? 0} days.` };
+      why: `Baseline formed. Recent window has ${r.contributing_days ?? r.distinct_days ?? 0} of ${r.required_days ?? 3} good days.` };
   }
   return { priority: 5, label: "No action", tone: "ok",
     why: "Baseline formed and recent walks are available. Open trend only if staff have a concern." };
@@ -412,19 +412,38 @@ function renderPeople() {
         <td>${p.last_usable_walk_at ? `${esc(when(p.last_usable_walk_at))}<div class="muted small">${esc(ago(p.last_usable_walk_at))}</div>` : "–"}</td>
         <td>${change || "–"}${change ? `<div class="muted small">vs own baseline</div>` : ""}</td>
         <td>${baselineFormed(p) ? pill("ok", "formed") : pill("watch", "forming")}
-          <div class="muted small">${b.walks} of ${b.reqWalks} walks · ${b.days} of ${b.reqDays} days</div>
+          <div class="muted small">${b.days} of ${b.reqDays} good days</div>
           <div class="progress"><span style="width:${b.pct}%"></span></div></td></tr>`;
     }).join("")}</tbody></table></div>`;
   $("peopleList").querySelectorAll("[data-person]").forEach((row) =>
     row.onclick = () => selectPerson(row.dataset.person));
 }
 
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
 function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
-  const points = walks
-    .filter((w) => ["eligible", "provisional"].includes(walkState(w)) &&
-                   asNumber(w.metrics?.[metric]) != null && toDate(w.created_at))
-    .sort((a, b) => toDate(a.created_at) - toDate(b.created_at))
-    .map((w) => ({ w, x: toDate(w.created_at).getTime(), y: asNumber(w.metrics[metric]) }));
+  const byDay = new Map();
+  walks.filter((w) => ["eligible", "provisional"].includes(walkState(w)) &&
+                      asNumber(w.metrics?.[metric]) != null && toDate(w.created_at))
+    .forEach((w) => {
+      const day = String(w.created_at_local || "").slice(0, 10) ||
+        toDate(w.created_at).toLocaleDateString("en-CA");
+      if (!byDay.has(day)) byDay.set(day, []);
+      byDay.get(day).push(w);
+    });
+  const points = [...byDay.entries()].sort().map(([day, dayWalks]) => {
+    const values = dayWalks.map((w) => asNumber(w.metrics[metric]));
+    const strides = dayWalks.reduce((n, w) => n + (w.summary?.strides_valid || 0), 0);
+    const maxStrides = Math.max(...dayWalks.map((w) => w.summary?.strides_valid || 0));
+    return { day, walks: dayWalks, x: new Date(`${day}T12:00:00`).getTime(),
+      y: median(values), min: Math.min(...values), max: Math.max(...values),
+      strides, complete: day < new Date().toLocaleDateString("en-CA"),
+      contributing: day < new Date().toLocaleDateString("en-CA") &&
+        strides >= 6 && (dayWalks.length >= 2 || maxStrides >= 4) };
+  });
   if (!points.length) {
     return `<div class="chartcard"><h3>${esc(title)}</h3>
       <p class="muted">No measured walks for this chart yet.</p></div>`;
@@ -434,8 +453,8 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
   if (minX === maxX) { minX -= 43200000; maxX += 43200000; }
   const refs = [baseline?.median, baseline?.min, baseline?.max, recent]
     .map(asNumber).filter((v) => v != null);
-  let minY = Math.min(...points.map((p) => p.y), ...refs);
-  let maxY = Math.max(...points.map((p) => p.y), ...refs);
+  let minY = Math.min(...points.map((p) => p.min), ...refs);
+  let maxY = Math.max(...points.map((p) => p.max), ...refs);
   const pad = Math.max((maxY - minY) * 0.15, metric === "gait_speed_mps" ? 0.05 : 3);
   minY -= pad; maxY += pad;
   const X = (v) => L + (v - minX) / (maxX - minX) * (W - L - R);
@@ -447,11 +466,13 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
     ? `<line x1="${L}" x2="${W - R}" y1="${Y(baseline.median)}" y2="${Y(baseline.median)}" class="chart-baseline"></line>` : "";
   const recentLine = asNumber(recent) != null
     ? `<line x1="${L}" x2="${W - R}" y1="${Y(recent)}" y2="${Y(recent)}" class="chart-recent"></line>` : "";
-  const dots = points.map(({ w, x, y }) => {
-    const provisional = walkState(w) === "provisional";
-    return `<circle cx="${X(x).toFixed(1)}" cy="${Y(y).toFixed(1)}" r="5"
-      class="${provisional ? "dot-provisional" : "dot-eligible"}">
-      <title>${esc(when(w.created_at))}: ${esc(num(y, digits, unit))}${provisional ? " (provisional)" : ""}</title></circle>`;
+  const dots = points.map((point) => {
+    const range = point.min !== point.max
+      ? `<line x1="${X(point.x).toFixed(1)}" x2="${X(point.x).toFixed(1)}"
+          y1="${Y(point.max).toFixed(1)}" y2="${Y(point.min).toFixed(1)}" class="chart-axis"></line>` : "";
+    return `${range}<circle cx="${X(point.x).toFixed(1)}" cy="${Y(point.y).toFixed(1)}" r="5"
+      class="${point.contributing ? "dot-eligible" : "dot-provisional"}">
+      <title>${esc(point.day)}: daily median ${esc(num(point.y, digits, unit))}, ${point.walks.length} walk(s), ${point.strides} strides, range ${esc(num(point.min, digits))}-${esc(num(point.max, digits, unit))}${point.contributing ? "" : point.complete ? " (not enough pooled strides)" : " (today, still collecting)"}</title></circle>`;
   }).join("");
   return `<div class="chartcard"><h3>${esc(title)}</h3>
     <svg class="trendchart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)} trend">
@@ -464,7 +485,7 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
       <text x="${W - R}" y="${H - 12}" text-anchor="end">${esc(new Date(maxX).toLocaleDateString([], { day: "numeric", month: "short" }))}</text>
       ${dots}
     </svg>
-    <div class="chartlegend muted">Filled: baseline-eligible · Hollow: provisional · Dashed: baseline median · Solid: recent median</div></div>`;
+    <div class="chartlegend muted">One dot per day: daily median · Line: that day's range · Filled: completed good day · Hollow: today or not enough pooled strides</div></div>`;
 }
 
 function renderPersonDetail() {
@@ -478,17 +499,25 @@ function renderPersonDetail() {
   }
   const b = p.baseline || {}, r = p.recent || {}, progress = baselineProgress(p);
   const summary = baselineFormed(p)
-    ? `Baseline formed from ${progress.walks} eligible walks across ${progress.days} days. ` +
-      `Recent speed is ${num(r.speed_mps_median, 2, " m/s")} (${signed(r.speed_change_mps, 2, " m/s")} from baseline), ` +
-      `and recent cadence is ${num(r.cadence_spm_median, 0, " steps/min")} (${signed(r.cadence_change_spm, 0)} from baseline).`
-    : `Baseline is still forming: ${progress.walks} of ${progress.reqWalks} eligible walks across ` +
-      `${progress.days} of ${progress.reqDays} days. Provisional walks are shown, but they do not move the baseline.`;
+    ? `Baseline formed from ${progress.days} good days. ` +
+      (r.speed_mps_median != null
+        ? `Recent speed is ${num(r.speed_mps_median, 2, " m/s")} (${signed(r.speed_change_mps, 2, " m/s")} from baseline), ` +
+          `and recent cadence is ${num(r.cadence_spm_median, 0, " steps/min")} (${signed(r.cadence_change_spm, 0)} from baseline).`
+        : `Recent change appears after ${r.required_days ?? 3} good days within ${r.window_days ?? 14} days.`)
+    : `Baseline is still forming: ${progress.days} of ${progress.reqDays} good days. ` +
+      `A good day pools at least ${progress.reqStridesPerDay} strides across good walks, or has one walk with at least 4 strides, and counts after that day ends.`;
   const walks = state.personWalks;
+  const latest = walks[0];
+  const latestLine = latest
+    ? `Last walk: ${when(latest.created_at)} · ${walkState(latest)} · ` +
+      `${num(latest.metrics?.gait_speed_mps, 2, " m/s")} · ${num(latest.metrics?.cadence_spm, 0, " steps/min")}`
+    : "No synced walks yet.";
   $("personDetail").innerHTML = `<section class="card person-detail">
     <button class="btn" id="backPeople">Back to People</button>
     <div class="row" style="margin-top:.8rem"><h2>${esc(personName(p))}${p.room ? ` <span class="muted">· Room ${esc(p.room)}</span>` : ""}</h2>
       ${baselineFormed(p) ? pill("ok", "baseline formed") : pill("watch", "baseline forming")}</div>
     <p>${esc(summary)}</p>
+    <p class="muted">${esc(latestLine)}</p>
     <div class="grid2 charts">
       ${chartSvg("Walking speed", " m/s", walks, "gait_speed_mps",
         { median: b.speed_mps_median, min: b.speed_mps_min, max: b.speed_mps_max },

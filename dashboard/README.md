@@ -218,11 +218,13 @@ When updating an existing deployment for Slice 1, do all three of these:
 
 ## Using it
 
-- **People** is the home page. Search or filter by unnamed, baseline forming,
-  baseline formed, or not seen recently. Open a person to see speed and
-  cadence trend dots, baseline state, walks, and the name/room form. Filled
-  dots are baseline-eligible walks; hollow dots are provisional and do not
-  move the baseline.
+- **People** is the staff triage queue, sorted by attention needed. Open a
+  person to see one daily-median speed/cadence dot per day, with that day's
+  range. A good day pools at least 6 strides across good walks, or has one
+  walk with at least 4 strides, and counts only after that day ends.
+  Baseline forms after 3 completed good days and uses
+  the median of daily medians; recent change needs 3 good days within
+  14 days. Hollow dots are today or days without enough pooled strides.
 - Staff can edit only display name and room from the browser. They cannot
   create/delete people or edit walking measures, baselines, or summaries.
 - **Walks** keeps the walk table and detail view, with Person and
