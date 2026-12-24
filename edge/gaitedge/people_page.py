@@ -346,6 +346,10 @@ class _PeoplePage:
                       if (folder / n).is_file()), None)
         if video is None:
             return None
+        if face.get("box"):
+            thumb = face_box_thumbnail(video, float(face.get("t") or 0.0), face["box"])
+            if thumb is not None:
+                return thumb
         return face_thumbnail(video, float(face.get("t") or 0.0),
                               np.asarray(face["embedding"], float), self._face_models(),
                               size_px=face.get("size_px"))
@@ -367,6 +371,41 @@ class _PeoplePage:
             if folder.is_dir():
                 return folder
         return None
+
+
+def face_box_thumbnail(video: Path, t: float, box) -> Optional[bytes]:
+    """Crop the face box recorded during analysis; no second face match.
+
+    ``box`` is normalised x, y, width, height, so it works for both the
+    original clip and the smaller overlay. Returns None for a malformed
+    box or unreadable frame, letting the caller use the older matching
+    thumbnail path for walks recorded before boxes were stored.
+    """
+    import cv2
+
+    try:
+        bx, by, bw, bh = (float(v) for v in box)
+    except (TypeError, ValueError):
+        return None
+    if bw <= 0 or bh <= 0 or bx < 0 or by < 0 or bx + bw > 1.01 or by + bh > 1.01:
+        return None
+    frames = _frames_near(video, t, count=1)
+    if not frames:
+        return None
+    img = frames[0]
+    h, w = img.shape[:2]
+    x, y, fw, fh = bx * w, by * h, bw * w, bh * h
+    side = 1.8 * max(fw, fh)
+    cx, cy = x + fw / 2, y + fh / 2
+    x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+    x1, y1 = int(min(w, cx + side / 2)), int(min(h, cy + side / 2))
+    crop = img[y0:y1, x0:x1]
+    if crop.size == 0:
+        return None
+    crop = cv2.resize(crop, (THUMB_PX, int(round(THUMB_PX * crop.shape[0] / crop.shape[1]))),
+                      interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return buf.tobytes() if ok else None
 
 
 def face_thumbnail(video: Path, t: float, embedding: np.ndarray, models,
@@ -566,8 +605,14 @@ function dur(s){if(s==null)return'';s=Math.round(s);if(s<60)return s+' s';return
 function when(iso,short){if(!iso)return'';const d=new Date(iso.replace(/([+-]\d\d)(\d\d)$/,'$1:$2'));if(isNaN(d))return iso;
   const date=d.toLocaleDateString([], {day:'numeric',month:'short'});
   return short?date:date+' '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});}
-function face(id,i,cls){return `<img class="${cls||''}" loading="lazy" alt="" src="/people/face/${encodeURIComponent(id)}/${i}.jpg"
-  onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'${cls||''} faceph',textContent:'no picture'}))">`;}
+function faceFallback(img){const next=+img.dataset.faceIndex+1;
+  if(next<+img.dataset.faceCount){img.dataset.faceIndex=next;
+    img.src='/people/face/'+encodeURIComponent(img.dataset.walkId)+'/'+next+'.jpg';return;}
+  img.replaceWith(Object.assign(document.createElement('div'),
+    {className:(img.dataset.faceClass||'')+' faceph',textContent:'no picture'}));}
+function face(id,i,cls,count,hide){return `<img class="${cls||''}" loading="lazy" alt="" src="/people/face/${encodeURIComponent(id)}/${i}.jpg"
+  data-walk-id="${esc(id)}" data-face-index="${i}" data-face-count="${count||i+1}" data-face-class="${cls||''}"
+  onerror="${hide?'this.remove()':'faceFallback(this)'}">`;}
 function label(i){return 'Person '+(i+1);}
 
 async function load(){
@@ -592,15 +637,16 @@ function render(){
     (data.identity_mode!=='faces'?` · <span class="warn">face capture is off (processing.identity: ${esc(data.identity_mode)}), so new walks add no faces</span>`:'');
   $('none').hidden=data.groups.length>0;
   $('people').innerHTML=groups.map(g=>{
-    const others=[...new Set(g.walks.map(w=>w.id))].filter(id=>id!==g.cover).slice(0,5);
+    const cover=g.walks.find(w=>w.id===g.cover)||g.walks[0];
+    const others=g.walks.filter(w=>w.id!==g.cover).slice(0,5);
     return `<div class="person ${g.id===selected?'sel':''}" data-id="${esc(g.id)}">
-      ${face(g.cover,0,'cover')}
+      ${face(cover.id,0,'cover',cover.faces.length)}
       <div class="name">${label(g.index)}</div>
       <div class="meta">${g.size} walk${g.size>1?'s':''} · ${g.first===g.last||g.size===1?when(g.last,true):when(g.first,true)+' – '+when(g.last,true)}</div>
       ${g.cohesion!=null?`<div class="meta">faces ${(100*g.cohesion).toFixed(0)}% alike within the group</div>`:''}
       ${g.dashboard_group_id?`<div class="meta">confirmed for dashboard (${g.confirmed_walk_count} of ${g.size} walks)</div>`:''}
       ${g.confirmed_conflict?`<div class="meta warn">walks already confirmed in different groups</div>`:''}
-      ${others.length?`<div class="strip">${others.map(id=>face(id,0)).join('')}</div>`:''}
+      ${others.length?`<div class="strip">${others.map(w=>face(w.id,0,'',w.faces.length)).join('')}</div>`:''}
     </div>`;}).join('');
   $('people').querySelectorAll('.person').forEach(el=>el.onclick=()=>select(el.dataset.id));
   const nf=data.without_faces;
@@ -623,13 +669,13 @@ function renderDetail(){
   let h=`<div class="card"><button class="close" onclick="select(null)">close</button>
     <h2>${label(g.index)} <span class="muted" style="font-weight:400;font-size:.85rem">· ${g.size} walk${g.size>1?'s':''}
       · first ${when(g.first)} · last ${when(g.last)}</span></h2>
-    <div class="faces">${g.walks.slice(0,16).map(w=>face(w.id,0)).join('')}</div>
+    <div class="faces">${g.walks.slice(0,16).map(w=>face(w.id,0,'',w.faces.length)).join('')}</div>
     <p class="note">${sp.length?`Average speed ${avg(sp).toFixed(2)} m/s over ${sp.length} walk${sp.length>1?'s':''}. `:''}${cad.length?`Average cadence ${avg(cad).toFixed(0)} steps/min. `:''}
       ${g.nearest_outside!=null&&g.nearest_outside>=data.strict-0.05?`<span class="warn">A walk outside this group is ${(100*g.nearest_outside).toFixed(0)}% alike: this person may also appear in another group.</span>`:''}</p>
     <div class="scroll"><table><thead><tr><th></th><th>Recorded</th><th class="num">Length</th><th>Result</th>
       <th class="num">Quality</th><th class="num">Strides</th><th class="num">Speed</th><th class="num">Cadence</th><th class="num">Faces</th><th></th></tr></thead><tbody>`;
   for(const w of g.walks){
-    h+=`<tr class="walk" data-id="${esc(w.id)}"><td>${face(w.id,0,'f')}</td><td style="white-space:nowrap">${when(w.created_at)}</td>
+    h+=`<tr class="walk" data-id="${esc(w.id)}"><td>${face(w.id,0,'f',w.faces.length)}</td><td style="white-space:nowrap">${when(w.created_at)}</td>
       <td class="num">${dur(w.duration_s)}</td>
       <td>${w.tone?`<span class="pill t-${esc(w.tone)}">${esc(w.tone)}</span> `:''}${esc(w.headline)}</td>
       <td class="num">${w.quality_score!=null?w.quality_score.toFixed(2):''}</td><td class="num">${w.strides_valid??''}</td>
@@ -693,7 +739,7 @@ function togglePlayer(id,g){
   const w=g.walks.find(x=>x.id===id);
   row.firstElementChild.innerHTML=w&&w.has_overlay
     ?`<video controls autoplay preload="metadata" src="/walks/media/${encodeURIComponent(id)}/overlay.mp4"></video>
-      <div class="faces">${w.faces.map((f,i)=>face(id,i)).join('')}</div>`
+      <div class="faces">${w.faces.map((f,i)=>face(id,i,'',i+1,true)).join('')}</div>`
     :'<span class="muted">No annotated replay was kept for this walk.</span>';
   row.hidden=false;
 }

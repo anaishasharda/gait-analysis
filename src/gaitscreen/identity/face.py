@@ -122,7 +122,10 @@ def face_embeddings(video_path: str | Path, raw: RawLandmarks, models: FaceModel
     """The clearest faces of the walker in a video, best first.
 
     Each item: ``embedding`` (128 floats), ``score`` (detector confidence),
-    ``size_px`` (face width in the original frame), ``t`` (seconds).
+    ``size_px`` (face width in the original frame), ``box`` (normalised
+    x, y, width, height in the original frame), ``t`` (seconds). The box
+    lets the local People page crop the same face picture later without
+    detecting and matching the face a second time.
     """
     from ..io.video import frames
 
@@ -203,8 +206,12 @@ def _face_in_frame(image: np.ndarray, raw: RawLandmarks, row: int, models: FaceM
     size = float(face[2]) / zoom
     if size < float(cfg.get("identity.face.min_face_px", 24)):
         return None
+    box = [round(float((x0 + face[0] / zoom) / w), 5),
+           round(float((y0 + face[1] / zoom) / h), 5),
+           round(float(face[2] / zoom / w), 5),
+           round(float(face[3] / zoom / h), 5)]
     return {"embedding": _pack(models.embed(crop, face)), "score": round(float(face[-1]), 3),
-            "size_px": round(size)}
+            "size_px": round(size), "box": box}
 
 
 def _pack(vector: np.ndarray) -> list[float]:

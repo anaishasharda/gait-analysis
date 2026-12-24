@@ -917,7 +917,10 @@ def test_people_page_groups_walks_by_face_and_keeps_faces_local(settings_factory
     preview = Preview(port=0, get_routes=get, prefix_routes=prefix)
     base = f"http://127.0.0.1:{preview.port}"
     try:
-        assert b"People" in urllib.request.urlopen(base + "/people").read()
+        html = urllib.request.urlopen(base + "/people").read()
+        assert b"People" in html
+        # Cover tries later stored faces when the first picture cannot be made.
+        assert b"faceFallback" in html and b"cover.faces.length" in html
         data = json.loads(urllib.request.urlopen(base + "/people/api/groups?strict=0.5").read())
         assert data["walks_total"] == 6 and data["walks_with_faces"] == 5
         assert sorted(g["size"] for g in data["groups"]) == [2, 3]
@@ -954,6 +957,25 @@ def test_people_pictures_are_made_ahead_once(settings_factory):
     assert page._ensure_thumb(todo[0], 0) is None
     assert (todo[0] / "faces" / "face_0.none").exists()
     assert page._missing_main_pictures() == [todo[1]]
+
+
+def test_people_face_box_thumbnail_crops_without_second_match(tmp_path):
+    import cv2
+
+    from gaitedge import people_page
+
+    video = tmp_path / "overlay.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 10, (320, 240))
+    assert writer.isOpened()
+    frame = np.zeros((240, 320, 3), np.uint8)
+    frame[40:100, 120:170] = (0, 0, 255)
+    for _ in range(10):
+        writer.write(frame)
+    writer.release()
+
+    thumb = people_page.face_box_thumbnail(video, 0.0, [120 / 320, 40 / 240, 50 / 320, 60 / 240])
+    assert thumb is not None and thumb[:2] == b"\xff\xd8"
+    assert people_page.face_box_thumbnail(video, 0.0, [2, 0, 0.1, 0.1]) is None
 
 
 def test_calibrate_page_saves_motion_region_and_resets_trigger(settings_factory):
