@@ -26,6 +26,7 @@ const state = {
   user: null, view: "people", devices: {}, deviceId: null, walks: [], commands: [],
   walkId: null, pendingWalkId: null, people: [], personId: null, personWalks: [],
   peopleSearch: "", peopleFilter: "all", peopleError: "", personFormDirty: false,
+  personWalksLoaded: false, personWalksError: "",
   unsub: { devices: null, walks: null, commands: null, people: null, personWalks: null },
 };
 
@@ -133,6 +134,22 @@ function personForWalk(w) {
   const id = w?.person_group_id || w?.person_id;
   return id ? state.people.find((p) => p.person_group_id === id || p._id === id) : null;
 }
+function effectivePersonWalks() {
+  // Collection-group query is authoritative across devices. Device walks
+  // already loaded for Walks view are a same-device fallback while that
+  // query loads or if it fails, so a known grouped walk never vanishes.
+  const byKey = new Map();
+  for (const w of state.walks) {
+    if ((w.person_group_id || w.person_id) === state.personId) {
+      byKey.set(`${w.device_id || state.deviceId || ""}/${w._id}`, w);
+    }
+  }
+  for (const w of state.personWalks) {
+    byKey.set(`${w.device_id || ""}/${w._id}`, w);
+  }
+  return [...byKey.values()].sort((a, b) =>
+    (toDate(b.created_at)?.getTime() || 0) - (toDate(a.created_at)?.getTime() || 0));
+}
 
 // ---------------------------------------------------------------- sign-in
 onAuthStateChanged(auth, async (user) => {
@@ -169,7 +186,7 @@ function stopAll() {
   for (const k of Object.keys(state.unsub)) { if (state.unsub[k]) state.unsub[k](); state.unsub[k] = null; }
   Object.assign(state, { devices: {}, deviceId: null, walks: [], commands: [], walkId: null,
     pendingWalkId: null, people: [], personId: null, personWalks: [], peopleError: "",
-    personFormDirty: false });
+    personFormDirty: false, personWalksLoaded: false, personWalksError: "" });
   for (const id of ["devices", "device", "walkDetail", "walks", "commands",
                     "peopleSummary", "peopleList", "personDetail"]) $(id).innerHTML = "";
   $("walksCard").hidden = true; $("commandsCard").hidden = true;
@@ -246,7 +263,7 @@ function watchPeople() {
       personName(a).localeCompare(personName(b), undefined, { numeric: true }));
     renderPeople();
     renderWalks();
-    if (state.personId && !state.personFormDirty) renderPersonDetail();
+    if (state.personId) renderPersonDetail();
   }, (err) => {
     state.peopleError = err.message;
     renderPeople();
@@ -256,7 +273,8 @@ function watchPeople() {
 
 function selectPerson(id, updateHash = true) {
   if (state.unsub.personWalks) state.unsub.personWalks();
-  Object.assign(state, { personId: id, personWalks: [], personFormDirty: false });
+  Object.assign(state, { personId: id, personWalks: [], personFormDirty: false,
+    personWalksLoaded: false, personWalksError: "" });
   setView("people", updateHash);
   renderPeople();
   renderPersonDetail();
@@ -267,8 +285,15 @@ function selectPerson(id, updateHash = true) {
       state.personWalks = snap.docs.map((d) => ({ _id: d.id, ...d.data() }))
         .sort((a, b) => (toDate(b.created_at)?.getTime() || 0) -
                         (toDate(a.created_at)?.getTime() || 0));
-      if (!state.personFormDirty) renderPersonDetail();
-    }, (err) => toast(`Could not read this person's walks: ${err.message}`, true));
+      state.personWalksLoaded = true;
+      state.personWalksError = "";
+      renderPersonDetail();
+    }, (err) => {
+      state.personWalksLoaded = true;
+      state.personWalksError = err.message;
+      renderPersonDetail();
+      toast(`Could not read this person's walks: ${err.message}`, true);
+    });
 }
 
 function selectDevice(id) {
@@ -281,6 +306,7 @@ function selectDevice(id) {
     (snap) => {
       state.walks = snap.docs.map((d) => ({ _id: d.id, ...d.data() }));
       renderWalks();
+      if (state.personId) renderPersonDetail();
       if (state.pendingWalkId && state.walks.some((w) => w._id === state.pendingWalkId)) {
         const pending = state.pendingWalkId;
         state.pendingWalkId = null;
@@ -462,7 +488,7 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
   const band = asNumber(baseline?.min) != null && asNumber(baseline?.max) != null
     ? `<rect x="${L}" y="${Y(baseline.max)}" width="${W - L - R}"
         height="${Math.max(1, Y(baseline.min) - Y(baseline.max))}" class="chart-band"></rect>` : "";
-  const median = asNumber(baseline?.median) != null
+  const baselineLine = asNumber(baseline?.median) != null
     ? `<line x1="${L}" x2="${W - R}" y1="${Y(baseline.median)}" y2="${Y(baseline.median)}" class="chart-baseline"></line>` : "";
   const recentLine = asNumber(recent) != null
     ? `<line x1="${L}" x2="${W - R}" y1="${Y(recent)}" y2="${Y(recent)}" class="chart-recent"></line>` : "";
@@ -476,7 +502,7 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
   }).join("");
   return `<div class="chartcard"><h3>${esc(title)}</h3>
     <svg class="trendchart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)} trend">
-      ${band}${median}${recentLine}
+      ${band}${baselineLine}${recentLine}
       <line x1="${L}" x2="${L}" y1="${T}" y2="${H - B}" class="chart-axis"></line>
       <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" class="chart-axis"></line>
       <text x="${L - 6}" y="${T + 4}" text-anchor="end">${esc(num(maxY, digits))}</text>
@@ -506,12 +532,17 @@ function renderPersonDetail() {
         : `Recent change appears after ${r.required_days ?? 3} good days within ${r.window_days ?? 14} days.`)
     : `Baseline is still forming: ${progress.days} of ${progress.reqDays} good days. ` +
       `A good day pools at least ${progress.reqStridesPerDay} strides across good walks, or has one walk with at least 4 strides, and counts after that day ends.`;
-  const walks = state.personWalks;
+  const walks = effectivePersonWalks();
+  const draft = state.personFormDirty ? {
+    name: $("personDisplayName")?.value, room: $("personRoom")?.value,
+    open: document.querySelector(".nameform")?.open,
+  } : null;
   const latest = walks[0];
   const latestLine = latest
     ? `Last walk: ${when(latest.created_at)} · ${walkState(latest)} · ` +
       `${num(latest.metrics?.gait_speed_mps, 2, " m/s")} · ${num(latest.metrics?.cadence_spm, 0, " steps/min")}`
-    : "No synced walks yet.";
+    : state.personWalksError ? `Walks could not be loaded: ${state.personWalksError}`
+    : state.personWalksLoaded ? "No synced walks yet." : "Loading walks…";
   $("personDetail").innerHTML = `<section class="card person-detail">
     <button class="btn" id="backPeople">Back to People</button>
     <div class="row" style="margin-top:.8rem"><h2>${esc(personName(p))}${p.room ? ` <span class="muted">· Room ${esc(p.room)}</span>` : ""}</h2>
@@ -526,11 +557,11 @@ function renderPersonDetail() {
         { median: b.cadence_spm_median, min: b.cadence_spm_min, max: b.cadence_spm_max },
         r.cadence_spm_median, 0)}
     </div>
-    <details class="nameform"><summary>Edit name and room</summary>
+    <details class="nameform" ${draft?.open ? "open" : ""}><summary>Edit name and room</summary>
     <form id="personNameForm">
       <div class="controls">
-        <label>Name <input id="personDisplayName" maxlength="100" value="${esc(p.display_name || "")}" placeholder="Resident name"></label>
-        <label>Room <input id="personRoom" maxlength="50" value="${esc(p.room || "")}" placeholder="Room"></label>
+        <label>Name <input id="personDisplayName" maxlength="100" value="${esc(draft?.name ?? p.display_name ?? "")}" placeholder="Resident name"></label>
+        <label>Room <input id="personRoom" maxlength="50" value="${esc(draft?.room ?? p.room ?? "")}" placeholder="Room"></label>
         <button class="btn primary" type="submit">Save</button>
       </div>
     </form></details>
@@ -549,7 +580,8 @@ function renderPersonDetail() {
           <td class="num">${s.quality_score != null ? num(s.quality_score, 2) : ""}</td>
           <td class="num">${s.strides_valid ?? m.n_strides_valid ?? ""}</td></tr>`;
       }).join("")}</tbody></table></div>`
-    : `<p class="muted">No synced walks for this person yet.</p>`}
+    : `<p class="muted">${state.personWalksError ? esc(state.personWalksError)
+        : state.personWalksLoaded ? "No synced walks for this person yet." : "Loading walks…"}</p>`}
   </section>`;
   $("backPeople").onclick = () => selectPerson(null);
   const form = $("personNameForm");
