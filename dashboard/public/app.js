@@ -125,10 +125,23 @@ function personAttention(p) {
 }
 function walkState(w) {
   const s = w?.summary || {};
+  if (w?.interrupted === true || s.interrupted === true) return "interrupted";
   if (w?.provisional === true || s.provisional === true) return "provisional";
   if (w?.baseline_eligible === true || s.baseline_eligible === true) return "eligible";
   if (w?.baseline_eligible === false || s.baseline_eligible === false) return "not eligible";
   return "unknown";
+}
+function walkResult(w) {
+  const s = w?.summary || {}, m = w?.metrics || {};
+  const measured = asNumber(m.gait_speed_mps) != null || asNumber(m.cadence_spm) != null;
+  if (walkState(w) === "interrupted") {
+    return { tone: "watch", headline: "Interrupted walk; not counted toward baseline" };
+  }
+  if (walkState(w) === "provisional" && measured) {
+    return { tone: "watch",
+      headline: "Short walk measured; more strides needed to count toward baseline" };
+  }
+  return { tone: s.tone || "", headline: s.headline || "" };
 }
 function personForWalk(w) {
   const id = w?.person_group_id || w?.person_id;
@@ -573,7 +586,7 @@ function renderPersonDetail() {
         const s = w.summary || {}, m = w.metrics || {}, ws = walkState(w);
         return `<tr data-walk="${esc(w._id)}" data-device="${esc(w.device_id || "")}">
           <td>${esc(when(w.created_at))}</td><td>${esc(w.device_id || "")}</td>
-          <td>${pill(s.tone || "", s.tone || "?")} ${esc(s.headline || "")}</td>
+          <td>${pill(walkResult(w).tone, walkResult(w).tone || "?")} ${esc(walkResult(w).headline)}</td>
           <td>${pill(ws === "eligible" ? "ok" : ws === "provisional" ? "watch" : "", ws)}</td>
           <td class="num">${m.gait_speed_mps != null ? num(m.gait_speed_mps, 2, " m/s") : ""}</td>
           <td class="num">${m.cadence_spm != null ? num(m.cadence_spm, 0) : ""}</td>
@@ -717,7 +730,7 @@ function renderWalks() {
       <td style="white-space:nowrap">${esc(when(w.created_at))}</td>
       <td>${person ? `<b>${esc(personName(person))}</b>${person.room ? `<div class="muted small">Room ${esc(person.room)}</div>` : ""}`
                     : `<span class="muted">${w.person_group_id ? esc(w.person_group_id) : "Not grouped"}</span>`}</td>
-      <td>${deleting ? pill("pending", "deleting") : pill(s.tone || "", s.tone || "?")} ${esc(s.headline || "")}</td>
+      <td>${deleting ? pill("pending", "deleting") : pill(walkResult(w).tone, walkResult(w).tone || "?")} ${esc(walkResult(w).headline)}</td>
       <td>${pill(ws === "eligible" ? "ok" : ws === "provisional" ? "watch" : "", ws)}</td>
       <td class="num">${m.gait_speed_mps != null ? num(m.gait_speed_mps, 2, " m/s") : ""}</td>
       <td class="num">${m.cadence_spm != null ? num(m.cadence_spm, 0) : ""}</td>
@@ -749,7 +762,7 @@ function renderWalkDetail() {
   const pendingDelete = deleting.all || deleting.ids.has(w._id);
   let h = `<section class="card"><button class="btn close" id="closeWalk">close</button>
     <h2>${esc(when(w.created_at))} ${pill(s.tone || "", s.tone || "?")}</h2>
-    <p><b>${esc(s.headline || "")}</b></p><p class="muted">${esc(s.detail || "")}</p>`;
+    <p><b>${esc(walkResult(w).headline)}</b></p><p class="muted">${esc(s.detail || "")}</p>`;
   if (Array.isArray(w.cards) && w.cards.length) {
     h += `<h3>Measures</h3><div class="metrics">` + w.cards.map((c) => `<div class="metric ${esc(c.status)}">
       <div class="n">${esc(c.name)}</div><div class="val">${c.value ? esc(c.value) : '<span class="muted">not measured</span>'}</div>

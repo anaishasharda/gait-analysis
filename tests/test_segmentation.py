@@ -345,3 +345,18 @@ def test_contact_toe_off_can_be_disabled(cfg):
     events = detect_events(series, passes[0], cfg).events
 
     assert {e.method for e in events if e.kind == "toe_off"} == {"zeni"}
+
+
+def test_detect_interruption_long_stationary_gap(cfg):
+    series, _, segments = _prepare(cfg, n_strides=10, speed_px_s=180.0)
+    mid = series.n_frames // 2
+    pause = 300  # about 5 s at synthetic fps
+    series.xy = np.insert(series.xy, [mid] * pause, series.xy[mid], axis=0)
+    series.visibility = np.insert(
+        series.visibility, [mid] * pause, series.visibility[mid], axis=0)
+    series.valid = np.insert(series.valid, [mid] * pause, series.valid[mid], axis=0)
+    series.t = np.arange(series.xy.shape[0]) / series.fps
+    result = direction_module.detect_interruption(
+        series, [(0, series.n_frames)], cfg)
+    assert result["interrupted"] is True
+    assert result["gap_s"] >= 4.0

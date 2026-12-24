@@ -765,3 +765,21 @@ def test_person_summary_baseline_waits_until_day_ends():
         now=datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
     assert next_day["baseline"]["status"] == "formed"
     assert next_day["baseline"]["contributing_days"] == 3
+
+
+def test_person_summary_ignores_interrupted_walks_for_pooling():
+    from gaitedge.person_groups import person_summary
+
+    walks = []
+    for day in (1, 2, 3):
+        for i in range(3):
+            walk = _summary_walk(day, eligible=False, provisional=True,
+                                 strides=2, suffix=str(i))
+            walk["summary"]["interrupted"] = True
+            walks.append(walk)
+    summary = person_summary(
+        "pilot-1", "grp_test", walks,
+        now=datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
+    assert summary["baseline"]["status"] == "forming"
+    assert summary["baseline"]["contributing_days"] == 0
+    assert summary["provisional_walk_count"] == 0

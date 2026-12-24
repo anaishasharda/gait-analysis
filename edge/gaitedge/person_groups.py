@@ -85,8 +85,15 @@ def _metric(walk: dict, key: str) -> Optional[float]:
     return _number((walk.get("metrics") or {}).get(key))
 
 
+def is_interrupted(walk: dict) -> bool:
+    summary = walk.get("summary") or {}
+    return bool(walk.get("interrupted") or summary.get("interrupted"))
+
+
 def is_baseline_eligible(walk: dict) -> bool:
     summary = walk.get("summary") or {}
+    if is_interrupted(walk):
+        return False
     if "baseline_eligible" in walk:
         eligible = bool(walk.get("baseline_eligible"))
     else:
@@ -101,6 +108,8 @@ def is_baseline_eligible(walk: dict) -> bool:
 
 
 def is_provisional(walk: dict) -> bool:
+    if is_interrupted(walk):
+        return False
     if "provisional" in walk:
         return bool(walk.get("provisional"))
     summary = walk.get("summary") or {}
@@ -138,7 +147,8 @@ def is_measured(walk: dict) -> bool:
     """Good reported walk: eligible, or provisional with at least 2 strides."""
     summary = walk.get("summary") or {}
     return bool(
-        summary.get("is_walk") is not False
+        not is_interrupted(walk)
+        and summary.get("is_walk") is not False
         and not summary.get("low_confidence")
         and _strides(walk) >= 2
         and (_metric(walk, "gait_speed_mps") is not None

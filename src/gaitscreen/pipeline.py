@@ -350,6 +350,11 @@ def _analyse_once(extraction: Extraction, cfg: Config, *, declared_device=None):
     # attempted. They run before flagging so a hallucinated body can be
     # rejected before any metric is compared with a threshold or baseline.
     recording = diagnose(extraction, analysis, cfg)
+    if getattr(analysis, "interrupted", False):
+        quality.baseline_eligible = False
+        quality.baseline_ineligible_reason = "interrupted walk"
+        quality.notes.append(
+            "interrupted walk excluded from baseline/recent pooling")
     walk_zone = analysis.walk_zone or {}
     if walk_zone.get("enabled") and walk_zone.get("included_strides", 0) < walk_zone.get(
             "baseline_min_strides", 4):

@@ -48,6 +48,9 @@ class SessionAnalysis:
     selected_segment: tuple[int, int] | None = None
     selected_segments: list[tuple[int, int]] = field(default_factory=list)
     discarded_segments: int = 0
+    interrupted: bool = False
+    interruption_gap_s: float = 0.0
+    discarded_pass_fragments: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -172,6 +175,13 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
             f"{agreement:.0%} frame agreement"
         )
 
+    interruption = direction_module.detect_interruption(
+        series, extraction.segments, cfg)
+    if interruption["interrupted"]:
+        notes.append(
+            f"interrupted walk: stationary gap of {interruption['gap_s']:.1f}s "
+            "between walking fragments; metrics are provisional and this walk "
+            "is excluded from baseline/recent pooling")
     passes = direction_module.find_passes(series, cfg, extraction.segments)
     if not passes:
         metrics.n_passes = 0
@@ -183,7 +193,11 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
             )
         return SessionAnalysis(
             metrics=metrics, angles=AngleCurves(percent=np.linspace(0, 100, 101)),
-            direction_method=method, view=view, notes=notes + [
+            direction_method=method, view=view,
+            interrupted=bool(interruption["interrupted"]),
+            interruption_gap_s=float(interruption["gap_s"]),
+            discarded_pass_fragments=int(interruption["discarded_pass_fragments"]),
+            notes=notes + [
                 "no walking pass could be segmented; the subject may not be fully "
                 "visible, or the walk may be too short"
             ],
@@ -310,8 +324,9 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
         metrics.stride_time_sd_s = None
     _check_internal_consistency(metrics, notes)
     _check_limb_interleaving(all_cycles, metrics, notes)
-    reference_cadence = independent_cadence_spm(series, cfg)
-    _check_against_independent_cadence(metrics, reference_cadence, notes)
+    if not interruption["interrupted"]:
+        reference_cadence = independent_cadence_spm(series, cfg)
+        _check_against_independent_cadence(metrics, reference_cadence, notes)
 
     if summary["n_valid"] < int(cfg["features.min_cycles_for_session"]):
         notes.append(
@@ -337,6 +352,9 @@ def analyse(extraction, cfg: Config) -> SessionAnalysis:
         selected_segment=selected_segment,
         selected_segments=selected_segments,
         discarded_segments=discarded_segments,
+        interrupted=bool(interruption["interrupted"]),
+        interruption_gap_s=float(interruption["gap_s"]),
+        discarded_pass_fragments=int(interruption["discarded_pass_fragments"]),
         notes=notes,
     )
 

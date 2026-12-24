@@ -154,6 +154,9 @@ def result_to_dict(result, cfg) -> dict:
             "assistive_device": result.quality.assistive_device,
             "assistive_device_source": result.quality.assistive_device_source,
             "discarded_segments": getattr(result.analysis, "discarded_segments", 0),
+            "interrupted": bool(getattr(result.analysis, "interrupted", False)),
+            "interruption_gap_s": getattr(result.analysis, "interruption_gap_s", 0.0),
+            "discarded_pass_fragments": getattr(result.analysis, "discarded_pass_fragments", 0),
         },
         "metrics": {k: v for k, v in _asdict(metrics).items()
                     if k not in ("unavailable", "low_confidence_metrics", "lower_bounds")},

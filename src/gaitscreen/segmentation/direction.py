@@ -83,6 +83,41 @@ def hip_velocity(series: PixelSeries, *, smooth_s: float = 0.3) -> np.ndarray:
     return np.gradient(smoothed) * series.fps
 
 
+def detect_interruption(series: PixelSeries, segments: list[tuple[int, int]], cfg: Config) -> dict:
+    """Detect a long stationary gap between walking fragments in one segment.
+
+    Interrupted walks are not pooled for baseline: pass-edge trimming and
+    fragment selection can otherwise change which strides count and move
+    cadence/speed even though the pause itself is excluded.
+    """
+    min_gap_s = float(cfg.get("segmentation.interrupted_gap_s", 2.0))
+    min_moving_s = float(cfg.get("segmentation.min_stride_time_s", 0.6))
+    min_pass_s = float(cfg.get("segmentation.max_stride_time_s", 2.5))
+    result = {"interrupted": False, "gap_s": 0.0, "discarded_pass_fragments": 0}
+    for start, stop in segments:
+        window = series.slice_frames(start, stop)
+        velocity = hip_velocity(window)
+        threshold = 0.05 * series.video.width / max(series.fps, 1) * series.fps * 0.1
+        moving = np.abs(velocity) >= threshold
+        runs = []
+        run_start = 0
+        for index in range(1, moving.size + 1):
+            if index == moving.size or moving[index] != moving[run_start]:
+                runs.append((bool(moving[run_start]), run_start, index))
+                run_start = index
+        moving_runs = [(a, b) for is_moving, a, b in runs
+                       if is_moving and (b - a) / series.fps >= min_moving_s]
+        for (_, prev_end), (next_start, _) in zip(moving_runs, moving_runs[1:]):
+            gap_s = (next_start - prev_end) / series.fps if series.fps else 0.0
+            if gap_s >= min_gap_s:
+                result["interrupted"] = True
+                result["gap_s"] = max(result["gap_s"], gap_s)
+        if result["interrupted"]:
+            result["discarded_pass_fragments"] += sum(
+                1 for a, b in moving_runs if (b - a) / series.fps < min_pass_s)
+    return result
+
+
 def find_passes(
     series: PixelSeries, cfg: Config, segments: list[tuple[int, int]]
 ) -> list[WalkPass]:
