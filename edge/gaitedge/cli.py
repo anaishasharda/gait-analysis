@@ -2,6 +2,7 @@
 
     python -m gaitedge bench   --clip walk.mp4 [--accuracy]
     python -m gaitedge run                       # the service: watch, record, process, upload
+    python -m gaitedge run --view-only           # stored walks/people + cloud, camera off
     python -m gaitedge record  --seconds 30      # one manual recording
     python -m gaitedge process walk.mp4          # analyse a file now, print the result
     python -m gaitedge status                    # queue, disk, last benchmark
@@ -61,7 +62,7 @@ def cmd_process(args) -> int:
 def cmd_run(args) -> int:
     from .agent import Agent
 
-    agent = Agent(_settings(args))
+    agent = Agent(_settings(args), view_only=args.view_only)
     return agent.run(max_clips=args.max_clips)
 
 
@@ -240,7 +241,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_bench)
 
     p = sub.add_parser("run", help="run the device service")
-    p.add_argument("--max-clips", type=int, default=None, help="stop after N clips (testing)")
+    run_mode = p.add_mutually_exclusive_group()
+    run_mode.add_argument("--max-clips", type=int, default=None,
+                          help="stop after N clips (testing)")
+    run_mode.add_argument("--view-only", action="store_true",
+                          help="maintenance mode: serve stored walks/people and "
+                               "sync the cloud without opening the camera; "
+                               "nothing new is recorded")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("record", help="record one walk now")

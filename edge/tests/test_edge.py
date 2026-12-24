@@ -1351,3 +1351,65 @@ def test_health_warns_when_blackout_enabled_without_region(settings_factory):
     agent._region_points = None
     health = agent.health_status()
     assert "blackout_no_region" in {i["code"] for i in health["issues"]}
+
+
+def test_view_only_runs_without_opening_camera(settings_factory, monkeypatch):
+    import threading
+    import time as _time
+
+    import pytest
+
+    from gaitedge import agent as agent_module
+    from gaitedge.agent import Agent
+
+    def forbidden_camera(settings):
+        raise AssertionError("view-only mode must not open the camera")
+
+    monkeypatch.setattr(agent_module, "open_source", forbidden_camera)
+    agent = Agent(settings_factory(preview__enabled=False,
+                                   health__no_motion_alert_s=1),
+                  view_only=True)
+    agent._health_state["last_motion_at"] = _time.time() - 7200
+    result = {}
+    thread = threading.Thread(
+        target=lambda: result.setdefault("code", agent.run()), daemon=True)
+    thread.start()
+    try:
+        deadline = _time.monotonic() + 5
+        while agent._status.get("state") != "view-only":
+            assert _time.monotonic() < deadline
+            _time.sleep(0.01)
+        status = agent.recording_status()
+        assert status["now"] == "view only"
+        assert status["enabled"] is False and status["view_only"] is True
+        health = agent.health_status()
+        by_code = {i["code"]: i["severity"] for i in health["issues"]}
+        assert by_code["view_only"] == "warning"
+        assert "camera_off" not in by_code
+        assert "blackout_no_region" not in by_code
+        assert "no_motion" not in by_code
+        assert agent._heartbeat()["view_only"] is True
+    finally:
+        agent.stop.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert result["code"] == 0
+
+    from gaitedge.cli import build_parser
+    args = build_parser().parse_args(["run", "--view-only"])
+    assert args.view_only is True and args.max_clips is None
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["run", "--view-only", "--max-clips", "1"])
+
+
+def test_view_only_rejects_recording_remote_actions(settings_factory):
+    import pytest
+
+    from gaitedge.agent import Agent
+    from gaitedge.remote import CommandRunner
+
+    agent = Agent(settings_factory(), view_only=True)
+    runner = CommandRunner(agent, cloud=None)
+    for action in ("pause_recording", "resume_recording", "restart_service"):
+        with pytest.raises(RuntimeError, match="view-only mode"):
+            runner._do(action, {})

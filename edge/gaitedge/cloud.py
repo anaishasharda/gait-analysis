@@ -454,8 +454,9 @@ class CloudSync:
 
         Pilot scale: read this facility's device walk records and group by
         the pseudonymous id already on each walk. No identity data is read
-        from the device or written to Firestore. Staff-entered name/room on
-        an existing person document are preserved.
+        from the device or written to Firestore. Name/room entered on the
+        device while faces are visible sync here; a newer dashboard
+        correction is preserved instead of being overwritten.
         """
         devices = self.firestore.list("devices", fields=["facility_id", "device_id"])
         device_ids = []
@@ -482,9 +483,11 @@ class CloudSync:
                 grouped.setdefault(str(group_id), []).append(walk)
 
         existing = {doc["_id"]: doc for doc in self.firestore.list(self.people_path)}
+        local_groups = self.assignments.groups()
         for group_id, walks in grouped.items():
             summary = person_summary(self.facility_id, group_id, walks,
-                                     existing.get(group_id))
+                                     existing.get(group_id),
+                                     local_group=local_groups.get(group_id))
             self.firestore.set(self.person_path(group_id), summary)
         for group_id in existing:
             if group_id not in grouped:

@@ -17,6 +17,7 @@ handy for aiming a camera but should not be left on in a care setting.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import numpy as np
+
+log = logging.getLogger("gaitedge")
 
 PAGE = """<!doctype html>
 <html><head><meta charset="utf-8"><title>gaitedge live view</title>
@@ -208,7 +211,13 @@ class Preview:
                     body = json.loads(self.rfile.read(length) or b"{}")
                 except ValueError:
                     return self._send(400, "text/plain", b"not JSON")
-                self._send(*preview._post_routes[path](body))
+                try:
+                    result = preview._post_routes[path](body)
+                except Exception as exc:  # noqa: BLE001 - answer, do not drop fetch
+                    log.exception("local page action %s failed", path)
+                    result = (500, "application/json", json.dumps(
+                        {"ok": False, "message": f"{type(exc).__name__}: {exc}"}).encode())
+                self._send(*result)
 
             def _send(self, status, ctype, body, headers=None):
                 self.send_response(status)

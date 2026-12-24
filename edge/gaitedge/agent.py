@@ -53,8 +53,12 @@ PRUNE_EVERY_S = 600
 
 
 class Agent:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, view_only: bool = False):
         self.settings = settings
+        #: Maintenance mode: serve stored walks/people and sync the cloud
+        #: without opening the camera. Explicit only; a normal run still
+        #: fails loudly when the camera cannot open.
+        self.view_only = bool(view_only)
         self.spool = Spool(settings.root / "spool")
         self.person_assignments = PersonAssignments(settings.root)
         self.uploader = Uploader(settings)
@@ -133,6 +137,9 @@ class Agent:
 
         log.info("gaitedge starting as %s, storage %s", self.settings.device_id,
                  self.settings.root)
+        if self.view_only:
+            log.warning("view-only mode: camera off, nothing will be recorded; "
+                        "stored walks/people and cloud sync remain available")
         for action in self.spool.recover(min_clip_s=float(self.settings["trigger.min_clip_s"])):
             log.info("recovered: %s", action)
         log.info("processing mode: %s", self.processing_mode())
@@ -147,8 +154,13 @@ class Agent:
         for t in workers:
             t.start()
         try:
-            self._camera_loop(max_clips)
-            if not self.stop.is_set():
+            if self.view_only:
+                self._write_status("view-only")
+                while not self.stop.wait(1.0):
+                    pass
+            else:
+                self._camera_loop(max_clips)
+            if not self.view_only and not self.stop.is_set():
                 # The camera ended by itself (a replayed file ran out, or the
                 # clip limit was reached) rather than by a shutdown signal:
                 # finish the queued work instead of abandoning it mid-way.
@@ -226,6 +238,10 @@ class Agent:
                        if self._clip_started is not None else None)
         if recording_s is not None:
             now, detail = "recording", "a walk is being recorded"
+        elif self.view_only:
+            now, detail = "view only", ("camera off by request; stored walks and "
+                                        "people can be reviewed and synced, but "
+                                        "nothing new is recorded")
         elif not self._camera_running:
             now, detail = "camera off", "the camera is not running"
         elif self.lens_session is not None:
@@ -245,7 +261,8 @@ class Agent:
         else:
             now, detail = "watching", "waiting for someone to walk through"
         return {
-            "mode": mode, "enabled": mode != "manual", "now": now, "detail": detail,
+            "mode": mode, "enabled": mode != "manual" and not self.view_only,
+            "view_only": self.view_only, "now": now, "detail": detail,
             "paused": self.recording_paused,
             "recording_s": round(recording_s, 1) if recording_s is not None else None,
             "job": self._status.get("job") if recording_s is not None else None,
@@ -670,7 +687,7 @@ class Agent:
             raise RuntimeError("the device is busy uploading; try again in a minute")
         return self._job_lock
 
-    def confirm_person_group(self, job_ids) -> dict:
+    def confirm_person_group(self, job_ids, display_name=None, room=None) -> dict:
         """Confirm a suggested local group for the staff dashboard.
 
         The caller supplies walk ids from the local people page. This does
@@ -692,7 +709,8 @@ class Agent:
                 job = self._find_job(job_id)
                 if job is None or not (job.dir / "result.json").is_file():
                     raise LookupError(f"walk {job_id} is not an analysed walk on this device")
-            group_id, created = self.person_assignments.confirm(ids)
+            group_id, created = self.person_assignments.confirm(
+                ids, display_name=display_name, room=room)
             queued = 0
             if self.cloud is not None:
                 for job_id in ids:
@@ -712,8 +730,11 @@ class Agent:
             lock.release()
         log.info("person group %s confirmed for %d walk(s); %d queued to resync",
                  group_id, len(ids), queued)
+        group = self.person_assignments.groups().get(group_id) or {}
         return {"person_group_id": group_id, "created": created,
                 "walks": len(ids), "queued": queued,
+                "display_name": group.get("display_name"),
+                "room": group.get("room"),
                 "cloud_enabled": self.cloud is not None}
 
     def delete_walk(self, job_id: str) -> str:
@@ -829,16 +850,27 @@ class Agent:
         if self.cloud is None:
             raise RuntimeError("cloud sync is not enabled on this device")
         n = 0
+        locked = []
         lock = self._locked()
         try:
             for job in self.spool.jobs("done"):
                 if (job.data.get("processed_on") == "device"
                         and not (job.data.get("cloud") or {}).get("synced_at")
                         and (job.dir / "result.json").exists()):
-                    self.spool.move(job, "upload", "queued for the cloud")
-                    n += 1
+                    try:
+                        self.spool.move(job, "upload", "queued for the cloud")
+                    except OSError as exc:
+                        locked.append(job.id)
+                        log.warning("could not queue %s for cloud: %s", job.id, exc)
+                    else:
+                        n += 1
         finally:
             lock.release()
+        if locked:
+            raise RuntimeError(
+                f"{n} stored walk(s) queued; {len(locked)} could not be moved "
+                f"because a file is open or locked ({', '.join(locked)}). "
+                "Close any replay or folder window for those walks and try again.")
         return n
 
     # -- control ---------------------------------------------------------------
@@ -991,6 +1023,10 @@ class Agent:
             issues.append(health_mod.issue(
                 "camera_stale", "error",
                 "camera opened but has never delivered a frame"))
+        elif self.view_only:
+            issues.append(health_mod.issue(
+                "view_only", "warning",
+                "view-only mode: camera off by request, nothing is being recorded"))
         elif not self._camera_running:
             uptime = now_mono - self._started_mono
             if uptime > float(self.settings["health.startup_grace_s"]):
@@ -1083,7 +1119,8 @@ class Agent:
                         "cloud_unreachable", "warning",
                         f"cloud not reached for {quiet / 60:.0f} min"
                         + (f": {self.cloud.last_error}" if self.cloud.last_error else "")))
-        if self.settings.get("record.blackout_outside_motion_region", True) \
+        if not self.view_only \
+                and self.settings.get("record.blackout_outside_motion_region", True) \
                 and not getattr(self, "_region_points", None):
             issues.append(health_mod.issue(
                 "blackout_no_region", "warning",
@@ -1112,7 +1149,8 @@ class Agent:
                        else now_wall - float(self._health_state.get(
                            "first_seen_at", now_wall)))
         alert_s = self.settings.get("health.no_motion_alert_s")
-        if alert_s and self.settings["trigger.mode"] == "motion" and no_motion_s > float(alert_s):
+        if alert_s and not self.view_only and self.settings["trigger.mode"] == "motion" \
+                and no_motion_s > float(alert_s):
             issues.append(health_mod.issue(
                 "no_motion", "warning",
                 f"no motion seen for {no_motion_s / 3600:.1f} h"))
@@ -1138,6 +1176,7 @@ class Agent:
             "clips_since_start": self.clips,
             "too_short_since_start": self.too_short,
             "recording_paused": self.recording_paused,
+            "view_only": self.view_only,
             "cloud": cloud,
         }
         self._health_cache = (now_mono, result)
@@ -1157,6 +1196,7 @@ class Agent:
             "device": self.settings.describe(),
             "version": __version__,
             "state": self._status.get("state"),
+            "view_only": self.view_only,
             "processing_mode": self.processing_mode(),
             "queue": health["queue"],
             "disk_used_gb": health["disk_used_gb"],

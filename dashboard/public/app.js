@@ -322,6 +322,9 @@ function filteredPeople() {
 }
 
 function renderPeople() {
+  const detailOpen = Boolean(state.personId);
+  $("peopleSummary").hidden = detailOpen;
+  $("peopleCard").hidden = detailOpen;
   renderPeopleSummary();
   const people = filteredPeople();
   $("peopleCount").textContent = state.people.length
@@ -334,10 +337,10 @@ function renderPeople() {
   }
   if (!state.people.length) {
     $("peopleList").innerHTML = `<div class="empty"><h3>No confirmed people yet</h3>
-      <p>On the hallway device, open the local <code>/people</code> page and confirm a suggested
-      group. After the next sync, that person will appear here for naming and baseline tracking.</p>
-      <p class="muted">Face pictures and face data stay on the device. Only the confirmed group id,
-      walking measures, and summary information sync to this dashboard.</p></div>`;
+      <p>On the hallway device, open the local <code>/people</code> page, check the faces,
+      enter the person's name and room, and confirm the group. After sync, that person
+      will appear here for baseline tracking.</p>
+      <p class="muted">Face pictures and face data stay on the device.</p></div>`;
     return;
   }
   if (!people.length) {
@@ -345,24 +348,20 @@ function renderPeople() {
     return;
   }
   $("peopleList").innerHTML = `<div class="scroll"><table class="people-table">
-    <thead><tr><th>Person</th><th>Status</th><th>Last usable walk</th><th>Baseline</th>
+    <thead><tr><th>Person</th><th>Last usable walk</th><th>Baseline</th>
       <th class="num">Recent speed</th><th class="num">Recent cadence</th>
-      <th class="num">Walks</th><th>Confidence</th></tr></thead>
+      <th class="num">Walks</th></tr></thead>
     <tbody>${people.map((p) => {
       const b = baselineProgress(p), r = p.recent || {};
       return `<tr data-person="${esc(p.person_group_id)}" class="${p.person_group_id === state.personId ? "sel" : ""}">
-        <td><b>${esc(personName(p))}</b>${p.room ? `<div class="muted">Room ${esc(p.room)}</div>` : ""}
-          <div class="muted small">${esc(p.person_group_id)}</div></td>
-        <td>${pill(personStatus(p) === "named" ? "ok" : "warning", personStatus(p))}
-          <div class="muted small">${esc(p.grouping_status || "grouping unknown")}</div></td>
+        <td><b>${esc(personName(p))}</b>${p.room ? `<div class="muted">Room ${esc(p.room)}</div>` : ""}</td>
         <td>${p.last_usable_walk_at ? `${esc(when(p.last_usable_walk_at))}<div class="muted small">${esc(ago(p.last_usable_walk_at))}</div>` : "–"}</td>
         <td>${baselineFormed(p) ? pill("ok", "formed") : pill("watch", "forming")}
           <div class="muted small">${b.walks} of ${b.reqWalks} walks · ${b.days} of ${b.reqDays} days</div>
           <div class="progress"><span style="width:${b.pct}%"></span></div></td>
         <td class="num">${r.speed_mps_median != null ? `${num(r.speed_mps_median, 2, " m/s")}<div class="muted small">${esc(signed(r.speed_change_mps, 2, " m/s"))} vs baseline</div>` : "–"}</td>
         <td class="num">${r.cadence_spm_median != null ? `${num(r.cadence_spm_median, 0)}<div class="muted small">${esc(signed(r.cadence_change_spm, 0))} vs baseline</div>` : "–"}</td>
-        <td class="num">${p.walk_count ?? "–"}<div class="muted small">${p.provisional_walk_count ?? 0} provisional</div></td>
-        <td>${esc(p.confidence || "unknown")}</td></tr>`;
+        <td class="num">${p.walk_count ?? "–"}<div class="muted small">${p.provisional_walk_count ?? 0} provisional</div></td></tr>`;
     }).join("")}</tbody></table></div>`;
   $("peopleList").querySelectorAll("[data-person]").forEach((row) =>
     row.onclick = () => selectPerson(row.dataset.person));
@@ -435,21 +434,9 @@ function renderPersonDetail() {
   const walks = state.personWalks;
   $("personDetail").innerHTML = `<section class="card person-detail">
     <button class="btn" id="backPeople">Back to People</button>
-    <div class="row" style="margin-top:.8rem"><h2>${esc(personName(p))}</h2>
-      ${pill(personStatus(p) === "named" ? "ok" : "warning", personStatus(p))}
-      ${baselineFormed(p) ? pill("ok", "baseline formed") : pill("watch", "baseline forming")}
-      <span class="muted">${esc(p.grouping_status || "")} · confidence ${esc(p.confidence || "unknown")}</span></div>
+    <div class="row" style="margin-top:.8rem"><h2>${esc(personName(p))}${p.room ? ` <span class="muted">· Room ${esc(p.room)}</span>` : ""}</h2>
+      ${baselineFormed(p) ? pill("ok", "baseline formed") : pill("watch", "baseline forming")}</div>
     <p>${esc(summary)}</p>
-    <p class="muted">Alerts are not enabled in this slice. ${baselineFormed(p)
-      ? "No sustained-change alert is being claimed from this page yet."
-      : "No alerts yet. Baselines are still forming."}</p>
-    <div class="tiles">
-      ${tile("Last usable walk", esc(p.last_usable_walk_at ? ago(p.last_usable_walk_at) : "never"), esc(when(p.last_usable_walk_at)))}
-      ${tile("Walks", p.walk_count ?? "–", `${p.usable_walk_count ?? 0} usable · ${p.provisional_walk_count ?? 0} provisional`)}
-      ${tile("Baseline speed", b.speed_mps_median != null ? num(b.speed_mps_median, 2, " m/s") : "forming", "")}
-      ${tile("Baseline cadence", b.cadence_spm_median != null ? num(b.cadence_spm_median, 0, " steps/min") : "forming", "")}
-      ${tile("Recent window", `${r.eligible_walks ?? 0} walks`, `${r.distinct_days ?? 0} days in ${r.window_days ?? 14} days`)}
-    </div>
     <div class="grid2 charts">
       ${chartSvg("Walking speed", " m/s", walks, "gait_speed_mps",
         { median: b.speed_mps_median, min: b.speed_mps_min, max: b.speed_mps_max },
@@ -458,15 +445,14 @@ function renderPersonDetail() {
         { median: b.cadence_spm_median, min: b.cadence_spm_min, max: b.cadence_spm_max },
         r.cadence_spm_median, 0)}
     </div>
-    <form id="personNameForm" class="nameform">
-      <h3>Name this group</h3>
+    <details class="nameform"><summary>Edit name and room</summary>
+    <form id="personNameForm">
       <div class="controls">
-        <label>Display name <input id="personDisplayName" maxlength="100" value="${esc(p.display_name || "")}" placeholder="Resident name"></label>
+        <label>Name <input id="personDisplayName" maxlength="100" value="${esc(p.display_name || "")}" placeholder="Resident name"></label>
         <label>Room <input id="personRoom" maxlength="50" value="${esc(p.room || "")}" placeholder="Room"></label>
-        <button class="btn primary" type="submit">Save name and room</button>
+        <button class="btn primary" type="submit">Save</button>
       </div>
-      <p class="muted small">Only name, room, and who edited them are saved from this page. Walking measures cannot be edited here.</p>
-    </form>
+    </form></details>
     <h3>Walks</h3>
     ${walks.length ? `<div class="scroll"><table class="person-walks">
       <thead><tr><th>Recorded</th><th>Device</th><th>Result</th><th>Baseline</th>
@@ -495,6 +481,8 @@ function renderPersonDetail() {
       display_name: $("personDisplayName").value.trim(),
       room: $("personRoom").value.trim(),
       updated_at: serverTimestamp(),
+      naming_updated_at: serverTimestamp(),
+      naming_source: "dashboard",
       updated_by: state.user.uid,
     };
     if (state.user.email) data.updated_by_email = state.user.email;
@@ -545,6 +533,7 @@ function renderDevice() {
   const h = d.health || {}, q = d.queue || {}, r = d.recording || {}, on = online(d);
   const issues = h.issues || [];
   const paused = !!(r.paused || h.recording_paused);
+  const viewOnly = !!(d.view_only || r.view_only || h.view_only);
   const cloud = h.cloud || {};
   $("device").innerHTML = `<section class="card">
     <div class="row"><h2>${esc(d.site || id)}</h2>
@@ -558,19 +547,19 @@ function renderDevice() {
       ${tile("Disk", `${num(d.disk_free_gb, 1)} GB free`, `${num(d.disk_used_gb, 1)} GB of walks`)}
       ${tile("CPU", d.cpu_temp_c != null ? `${num(d.cpu_temp_c, 0)} °C` : "–", d.cpu_temp_c > 80 ? "hot: throttling likely" : "temperature")}
       ${tile("Last walk", esc(ago(h.last_walk_at)), `motion ${esc(ago(h.last_motion_at))}`)}
-      ${tile("Camera", h.camera && h.camera.actual_fps ? `${num(h.camera.actual_fps, 0)} fps` : "–",
-        h.camera ? `${esc(h.camera.width)}×${esc(h.camera.height)}, set to ${esc(h.camera.configured_fps)} fps` : "")}
+      ${tile("Camera", viewOnly ? "off" : h.camera && h.camera.actual_fps ? `${num(h.camera.actual_fps, 0)} fps` : "–",
+        viewOnly ? "view-only maintenance mode" : h.camera ? `${esc(h.camera.width)}×${esc(h.camera.height)}, set to ${esc(h.camera.configured_fps)} fps` : "")}
       ${tile("Cloud", cloud.pending_deletions ? `${cloud.pending_deletions} deleting` : "in sync", esc(cloud.error || ""))}
     </div>
     ${issues.length ? `<ul class="issues">${issues.map((i) => `<li class="${esc(i.severity)}">${esc(i.message)}</li>`).join("")}</ul>` : ""}
     <div class="actions">
-      ${paused ? `<button class="btn primary" data-act="resume_recording">Resume recording</button>`
+      ${viewOnly ? "" : paused ? `<button class="btn primary" data-act="resume_recording">Resume recording</button>`
                : `<button class="btn" data-act="pause_recording">Pause recording</button>`}
       <button class="btn" data-act="refresh_status">Refresh status</button>
       <button class="btn" data-act="get_logs">Get recent logs</button>
       <button class="btn" data-act="retry_uploads">Retry uploads now</button>
       <button class="btn" data-act="sync_existing">Send older walks</button>
-      <button class="btn" data-act="restart_service">Restart service</button>
+      ${viewOnly ? "" : `<button class="btn" data-act="restart_service">Restart service</button>`}
       <button class="btn danger" data-act="clear_walks">Clear all walks…</button>
     </div></section>`;
   $("device").querySelectorAll("[data-act]").forEach((b) => (b.onclick = () => deviceAction(b.dataset.act)));

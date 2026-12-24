@@ -115,9 +115,11 @@ the cloud was set up, press **Send older walks** on the dashboard.
 
 People do not appear from face matching in the cloud. First confirm a
 suggested group on the device's local People page (`http://localhost:8080/people`
-when using the local preview). After sync, the confirmed pseudonymous group
-appears under **People** as an unnamed group, where staff can add a display
-name and room. Face pictures and face data remain on the device.
+when using the local preview), entering the person's name and room there while
+the face pictures are visible. After sync, the confirmed pseudonymous group
+appears under **People** with that name and room; staff can correct them in
+the dashboard later, and a newer dashboard correction is not overwritten by
+device sync. Face pictures and face data remain on the device.
 
 ### 5. Publish the security rules
 

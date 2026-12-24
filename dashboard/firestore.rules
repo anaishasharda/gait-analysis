@@ -45,12 +45,15 @@ service cloud.firestore {
     function validPersonNaming() {
       let changed = request.resource.data.diff(resource.data).affectedKeys();
       return changed.hasOnly(['display_name', 'room', 'updated_at',
+                              'naming_updated_at', 'naming_source',
                               'updated_by', 'updated_by_email'])
         && request.resource.data.display_name is string
         && request.resource.data.display_name.size() <= 100
         && request.resource.data.room is string
         && request.resource.data.room.size() <= 50
         && request.resource.data.updated_at == request.time
+        && request.resource.data.naming_updated_at == request.time
+        && request.resource.data.naming_source == 'dashboard'
         && request.resource.data.updated_by == request.auth.uid
         && (!('updated_by_email' in request.resource.data)
             || request.resource.data.updated_by_email == request.auth.token.email);

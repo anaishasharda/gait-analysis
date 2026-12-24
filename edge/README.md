@@ -153,6 +153,15 @@ It encodes a few frames a second, and only while someone is watching.
   where people are filmed.
 * `preview.enabled: false` turns it off.
 
+**View-only maintenance mode.** `gaitedge run --view-only` serves the stored
+walks and people pages and keeps cloud sync running without opening the
+camera, for inspecting walks, confirming people groups, or clearing a sync
+backlog while the camera is disconnected. Nothing new is recorded, the
+device reports `view only` health, and the dashboard hides pause/resume and
+restart actions. It is explicit only: a normal `gaitedge run` still fails
+loudly if the camera cannot open, rather than silently hiding a broken
+camera. Stop view-only with Ctrl+C, then start the normal service to record.
+
 **Walks** (`/walks`, linked from the live view) shows what the device holds
 and what it found, refreshed every few seconds and read straight from the
 on-disk queue:

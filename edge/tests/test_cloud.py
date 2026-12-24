@@ -690,3 +690,35 @@ def test_dashboard_declares_collection_group_index_for_person_walks():
               for item in override["indexes"] if "order" in item}
     assert ("ASCENDING", "COLLECTION_GROUP") in scopes
     assert ("ASCENDING", "COLLECTION") in scopes
+
+
+def test_local_name_room_syncs_and_newer_dashboard_correction_wins(cloud_agent):
+    agent, firestore, _ = cloud_agent
+    job = _analysed_job(agent)
+    while agent.spool.jobs("upload"):
+        agent._upload(agent.spool.next("upload"))
+
+    confirmed = agent.confirm_person_group(
+        [job.id], display_name="Test Vishal", room="Garage")
+    group_id = confirmed["person_group_id"]
+    assert confirmed["display_name"] == "Test Vishal"
+    assert confirmed["room"] == "Garage"
+    while agent.spool.jobs("upload"):
+        agent._upload(agent.spool.next("upload"))
+
+    person_path = f"facilities/pilot-1/people/{group_id}"
+    person = firestore.docs[person_path]
+    assert person["display_name"] == "Test Vishal"
+    assert person["room"] == "Garage"
+    assert person["status"] == "named"
+    assert person["naming_source"] == "device"
+
+    # A newer dashboard correction is not overwritten by device rebuilds.
+    firestore.docs[person_path].update(
+        display_name="Vishal Sharda", room="Home",
+        naming_updated_at="2999-01-01T00:00:00+00:00",
+        naming_source="dashboard")
+    agent.cloud.sync_people()
+    assert firestore.docs[person_path]["display_name"] == "Vishal Sharda"
+    assert firestore.docs[person_path]["room"] == "Home"
+    assert firestore.docs[person_path]["naming_source"] == "dashboard"

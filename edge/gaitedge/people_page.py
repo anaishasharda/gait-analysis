@@ -67,11 +67,19 @@ def routes(agent: "Agent") -> tuple[dict, dict]:
 def post_routes(agent: "Agent") -> dict:
     def confirm_group(body: dict):
         try:
-            result = agent.confirm_person_group(body.get("ids"))
+            result = agent.confirm_person_group(
+                body.get("ids"),
+                display_name=body.get("display_name") if "display_name" in body else None,
+                room=body.get("room") if "room" in body else None)
         except (ValueError, LookupError) as exc:
             return _json(400, {"ok": False, "message": str(exc)})
         except RuntimeError as exc:
             return _json(409, {"ok": False, "message": str(exc)})
+        except OSError as exc:
+            return _json(409, {"ok": False, "message": (
+                "The group was confirmed on this device, but its walk could "
+                f"not be queued to sync: {exc}. Close any replay of this walk, "
+                "wait a few seconds, and confirm the group again.")})
         return _json(200, {"ok": True, **result})
 
     return {"/people/confirm-group": confirm_group}
@@ -200,6 +208,10 @@ class _PeoplePage:
                 "id": with_faces[medoid]["id"],     # stable while its face is the best
                 "cover": with_faces[medoid]["id"],
                 "dashboard_group_id": overlaps[0][0] if len(overlaps) == 1 else None,
+                "dashboard_display_name": (confirmed[overlaps[0][0]].get("display_name")
+                                           if len(overlaps) == 1 else None),
+                "dashboard_room": (confirmed[overlaps[0][0]].get("room")
+                                   if len(overlaps) == 1 else None),
                 "confirmed_walk_count": overlaps[0][1] if len(overlaps) == 1 else 0,
                 "confirmed_conflict": len(overlaps) > 1,
                 "size": len(members),
@@ -512,7 +524,7 @@ PAGE = r"""<!doctype html>
   video{width:100%;max-width:820px;border-radius:8px;background:#000;display:block;margin:.4rem 0}
   .close{float:right;background:var(--line);color:var(--ink);border:0;border-radius:8px;padding:.3rem .7rem;cursor:pointer}
   .dangerbtn{background:#5a2620;color:#ffc2b8;border:0;border-radius:8px;padding:.45rem .8rem;cursor:pointer;font-weight:700}
-  .confirmbtn{background:#16443d;color:#9fe3d5;border:0;border-radius:8px;padding:.45rem .8rem;cursor:pointer;font-weight:700}
+  .namefields{display:flex;gap:1rem;flex-wrap:wrap;margin:.8rem 0}.namefields label{display:flex;flex-direction:column;gap:.25rem}.namefields input{padding:.45rem .6rem;border-radius:.4rem;border:1px solid #35525c;background:#102027;color:#e8f0f2}.confirmbtn{background:#16443d;color:#9fe3d5;border:0;border-radius:8px;padding:.45rem .8rem;cursor:pointer;font-weight:700}
   .confirmbtn:disabled{opacity:.55;cursor:default}
   .note{color:var(--muted);font-size:.83rem;margin:.5rem 0 0}
   .empty{color:var(--muted);padding:1rem 0}
@@ -628,7 +640,12 @@ function renderDetail(){
   }
   const allConfirmed=g.dashboard_group_id&&g.confirmed_walk_count===g.size;
   h+=`</tbody></table></div><p class="note">Click a walk to play its annotated replay here; “details” opens its full result.</p>
-    <p><button class="confirmbtn" id="confirmGroup" ${allConfirmed||g.confirmed_conflict?'disabled':''}>${allConfirmed?'Confirmed for dashboard':g.dashboard_group_id?'Confirm these walks for dashboard':'Confirm this group for dashboard'}</button></p>
+    <div class="namefields">
+      <label>Name <input id="groupName" maxlength="100" value="${esc(g.dashboard_display_name||'')}" placeholder="Resident name"></label>
+      <label>Room <input id="groupRoom" maxlength="50" value="${esc(g.dashboard_room||'')}" placeholder="Room"></label>
+    </div>
+    <p class="note">Name this person here, while the faces above are visible. Name and room sync to the dashboard; face pictures and embeddings stay on this device.</p>
+    <p><button class="confirmbtn" id="confirmGroup" ${g.confirmed_conflict?'disabled':''}>${allConfirmed?'Save name/room and resync walks':g.dashboard_group_id?'Confirm these walks for dashboard':'Confirm this group for dashboard'}</button></p>
     <p class="note">${g.confirmed_conflict?'Some walks above are already confirmed in different dashboard groups. Group correction is not in this slice, so this suggested group cannot be confirmed as shown.':'Confirmation is a human decision after checking the faces. Only a pseudonymous group id and gait measures sync; face pictures and embeddings stay on this device. New walks are not added automatically yet: confirm the updated group again when they appear.'}</p>
     <p><button class="dangerbtn" id="deleteGroup">Delete all ${g.size} walk${g.size>1?'s':''} for this person…</button></p>
     <p class="note">Deletes every walk listed above on this device and, when cloud sync is on, its cloud copy and replay video. Check the faces first: groups are suggestions and may include another person or miss walks in another group.</p></div>`;
@@ -643,8 +660,9 @@ async function confirmGroup(g){
   if(!confirm(`Confirm these ${ids.length} walk${ids.length>1?'s':''} as one person for the staff dashboard?\n\n`+
     'Check the faces above first. Only a pseudonymous group id and gait measures sync; face pictures and embeddings stay on this device.'))return;
   try{
+    const display_name=$('groupName').value.trim(), room=$('groupRoom').value.trim();
     const r=await fetch('/people/confirm-group',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({ids})});
+      body:JSON.stringify({ids,display_name,room})});
     const out=await r.json().catch(()=>({}));
     if(!r.ok||!out.ok)throw new Error(out.message||('confirm failed ('+r.status+')'));
     alert(out.cloud_enabled?`Confirmed. ${out.queued} already-synced walk(s) queued to sync again; the person will appear on the dashboard after sync.`:'Confirmed on this device. Turn on cloud sync to show this person on the dashboard.');

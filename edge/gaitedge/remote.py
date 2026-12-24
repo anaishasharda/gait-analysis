@@ -109,7 +109,7 @@ class CommandRunner:
             result, output = self._do(action, command)
             status = "done"
             restart = action == "restart_service"
-        except (ValueError, LookupError, RuntimeError) as exc:
+        except (ValueError, LookupError, RuntimeError, OSError) as exc:
             result, output, status = str(exc), None, "failed"
         # Written before a restart, or the restarted service would run it again.
         self.cloud.finish_command(command_id, status, result=result, output=output)
@@ -118,6 +118,11 @@ class CommandRunner:
 
     def _do(self, action: str, command: dict) -> tuple[str, Optional[str]]:
         agent = self.agent
+        if getattr(agent, "view_only", False) and action in (
+                "pause_recording", "resume_recording", "restart_service"):
+            raise RuntimeError(
+                "device is in view-only mode with the camera off; stop that "
+                "session and start the normal service to record")
         if action == "refresh_status":
             agent.push_cloud_status(force=True)
             return "status updated", None

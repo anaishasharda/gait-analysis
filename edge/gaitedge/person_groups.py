@@ -149,6 +149,9 @@ class PersonAssignments:
                 "walk_ids": list(dict.fromkeys(walk_ids)),
                 "confirmed_at": group.get("confirmed_at"),
                 "updated_at": group.get("updated_at"),
+                "display_name": group.get("display_name") or None,
+                "room": group.get("room") or None,
+                "naming_updated_at": group.get("naming_updated_at"),
             }
         return {"version": 1, "groups": clean}
 
@@ -171,7 +174,7 @@ class PersonAssignments:
                         "grouping_reason": "confirmed on device"}
         return None
 
-    def confirm(self, walk_ids) -> tuple[str, bool]:
+    def confirm(self, walk_ids, display_name=None, room=None) -> tuple[str, bool]:
         """Record a human-confirmed group. Returns ``(group_id, created)``.
 
         Confirming more walks for the same group extends it. A walk already
@@ -188,6 +191,11 @@ class PersonAssignments:
                 ids.append(walk_id)
         if len(ids) > 500:
             raise ValueError("too many walk ids (500 at most)")
+        for label, value, limit in (("display name", display_name, 100),
+                                    ("room", room, 50)):
+            if value is not None and (not isinstance(value, str)
+                                      or len(value.strip()) > limit):
+                raise ValueError(f"{label} must be text of at most {limit} characters")
 
         with self._lock:
             data = self._load()
@@ -207,9 +215,17 @@ class PersonAssignments:
                 created = False
             else:
                 group_id = "grp_" + secrets.token_hex(8)
-                groups[group_id] = {"walk_ids": ids, "confirmed_at": now,
-                                    "updated_at": now}
+                group = {"walk_ids": ids, "confirmed_at": now,
+                         "updated_at": now, "display_name": None,
+                         "room": None, "naming_updated_at": None}
+                groups[group_id] = group
                 created = True
+            if display_name is not None or room is not None:
+                if display_name is not None:
+                    group["display_name"] = display_name.strip() or None
+                if room is not None:
+                    group["room"] = room.strip() or None
+                group["naming_updated_at"] = now
             self._save(data)
             return group_id, created
 
@@ -240,7 +256,8 @@ class PersonAssignments:
 
 def person_summary(facility_id: str, group_id: str, walks: list[dict],
                    existing: Optional[dict] = None,
-                   now: Optional[datetime] = None) -> dict:
+                   now: Optional[datetime] = None,
+                   local_group: Optional[dict] = None) -> dict:
     """Dashboard summary for one confirmed group, from cloud walk records."""
     existing = existing or {}
     now = now or _now()
@@ -340,12 +357,28 @@ def person_summary(facility_id: str, group_id: str, walks: list[dict],
     else:
         confidence = "low"
 
-    display_name = existing.get("display_name") or None
+    local_group = local_group or {}
+    local_named_at = parse_walk_time(local_group.get("naming_updated_at"))
+    cloud_named_at = parse_walk_time(existing.get("naming_updated_at"))
+    use_local_naming = bool(local_named_at and
+                            (cloud_named_at is None or local_named_at >= cloud_named_at))
+    if use_local_naming:
+        display_name = local_group.get("display_name") or None
+        room = local_group.get("room") or None
+        naming_updated_at = _iso(local_named_at)
+        naming_source = "device"
+    else:
+        display_name = existing.get("display_name") or None
+        room = existing.get("room") or None
+        naming_updated_at = _iso(cloud_named_at)
+        naming_source = existing.get("naming_source") or ("dashboard" if display_name or room else None)
     return {
         "facility_id": facility_id,
         "person_group_id": group_id,
         "display_name": display_name,
-        "room": existing.get("room") or None,
+        "room": room,
+        "naming_updated_at": naming_updated_at,
+        "naming_source": naming_source,
         "status": "named" if display_name else "unnamed",
         "grouping_status": "confirmed",
         "first_seen_at": _iso(first_seen),

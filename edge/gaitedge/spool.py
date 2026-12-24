@@ -89,7 +89,19 @@ class Spool:
         if event:
             job.note(event, **detail)
             job.save()
-        os.replace(job.dir, target)
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                os.replace(job.dir, target)
+                break
+            except PermissionError:
+                # Windows refuses to move a folder while a replay, face
+                # picture, antivirus, or indexer has a file inside it open.
+                # Those locks are usually brief; retry instead of failing
+                # the staff action that queued this walk.
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
         job.dir = target
         return job
 
