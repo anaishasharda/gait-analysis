@@ -783,3 +783,32 @@ def test_person_summary_ignores_interrupted_walks_for_pooling():
     assert summary["baseline"]["status"] == "forming"
     assert summary["baseline"]["contributing_days"] == 0
     assert summary["provisional_walk_count"] == 0
+
+
+def test_people_summaries_sync_at_startup_then_hourly(cloud_agent, monkeypatch):
+    from gaitedge.cloud import CloudError
+
+    agent, _, _ = cloud_agent
+    calls = []
+
+    def sync_people():
+        calls.append(1)
+        return 0
+
+    monkeypatch.setattr(agent.cloud, "sync_people", sync_people)
+    assert agent.settings["cloud.people_sync_s"] == 3600
+    assert agent.sync_people_periodically(now=100.0) is True
+    assert agent.sync_people_periodically(now=100.0 + 3599) is False
+    assert agent.sync_people_periodically(now=100.0 + 3600) is True
+    assert len(calls) == 2
+
+    def fail():
+        calls.append(1)
+        raise CloudError("offline")
+
+    monkeypatch.setattr(agent.cloud, "sync_people", fail)
+    with pytest.raises(CloudError):
+        agent.sync_people_periodically(now=100.0 + 7200)
+    assert agent.sync_people_periodically(now=100.0 + 7200 + 599) is False
+    monkeypatch.setattr(agent.cloud, "sync_people", sync_people)
+    assert agent.sync_people_periodically(now=100.0 + 7200 + 600) is True

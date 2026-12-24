@@ -95,6 +95,7 @@ cloud:
   upload_video: true          # annotated replay (outside the walking area blacked out)
   status_s: 60                # dashboard status refresh
   poll_s: 15                  # how often dashboard actions are picked up
+  people_sync_s: 3600         # rebuild baseline/recent person summaries hourly
   cloudinary:
     cloud_name: null
     api_key: null

@@ -167,6 +167,7 @@ DEFAULTS: dict[str, Any] = {
         "upload_video": True,          # the annotated replay, to Cloudinary
         "status_s": 60,                # how often the dashboard's status updates
         "poll_s": 15,                  # how often dashboard actions are checked
+        "people_sync_s": 3600,         # rebuild baseline/recent person summaries
         "cloudinary": {
             "cloud_name": None,
             "api_key": None,
@@ -320,7 +321,7 @@ def _validate(data: dict) -> None:
             if missing:
                 problems.append("cloud.cloudinary needs " + ", ".join(missing)
                                 + " (or set cloud.upload_video: false)")
-        for key in ("status_s", "poll_s"):
+        for key in ("status_s", "poll_s", "people_sync_s"):
             try:
                 if float(cloud.get(key)) < 5:
                     problems.append(f"cloud.{key} must be at least 5 seconds")

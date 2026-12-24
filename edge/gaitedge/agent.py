@@ -69,6 +69,7 @@ class Agent:
         self._control = self._load_control()
         self._restart_reason: Optional[str] = None
         self._last_status_push = 0.0
+        self._next_people_sync_at = 0.0
         self.cloud = None
         self._cloud_setup_error: Optional[str] = None
         if settings["cloud.enabled"]:
@@ -929,11 +930,37 @@ class Agent:
             except CloudError as exc:
                 report("commands", exc)
             try:
+                self.sync_people_periodically()
+            except CloudError as exc:
+                report("people sync", exc)
+            try:
                 if self.cloud.process_deletions():
                     self._health_cache = None
             except CloudError as exc:
                 report("deletion", exc)
             self.stop.wait(poll_s)
+
+    def sync_people_periodically(self, now: Optional[float] = None) -> bool:
+        """Rebuild person summaries at startup, then hourly by default.
+
+        Baseline good days count only after the local day ends. Without a
+        periodic rebuild, a continuously running hallway service would keep
+        yesterday's summary until another walk happened to sync.
+        """
+        if self.cloud is None:
+            return False
+        now = time.monotonic() if now is None else now
+        if now < self._next_people_sync_at:
+            return False
+        try:
+            self.cloud.sync_people()
+        except CloudError:
+            # Retry in 10 minutes, not every cloud poll, while offline.
+            self._next_people_sync_at = now + 600
+            raise
+        interval = float(self.settings.get("cloud.people_sync_s", 3600))
+        self._next_people_sync_at = now + max(60.0, interval)
+        return True
 
     def push_cloud_status(self, force: bool = False) -> None:
         if self.cloud is None:
