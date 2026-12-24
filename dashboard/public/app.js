@@ -245,6 +245,7 @@ $("peopleFilter").addEventListener("change", (e) => {
   state.peopleFilter = e.target.value; renderPeople();
 });
 $("walkDevice").addEventListener("change", (e) => selectDevice(e.target.value));
+$("deleteUngrouped").addEventListener("click", deleteUngroupedWalks);
 
 // ---------------------------------------------------------------- data
 function watchDevices() {
@@ -712,14 +713,50 @@ function deletingIds() {
   for (const c of state.commands) {
     if (!["pending", "running"].includes(c.status)) continue;
     if (c.action === "delete_walk") ids.add(c.walk_id);
-    if (c.action === "delete_walks" && Array.isArray(c.walk_ids)) c.walk_ids.forEach((id) => ids.add(id));
+    if (["delete_walks", "delete_ungrouped_walks"].includes(c.action) &&
+        Array.isArray(c.walk_ids)) c.walk_ids.forEach((id) => ids.add(id));
     if (c.action === "clear_walks") all = true;
   }
   return { ids, all };
 }
 
+function ungroupedWalks() {
+  const del = deletingIds();
+  return state.walks.filter((w) =>
+    !w.person_group_id && !w.person_id && !del.all && !del.ids.has(w._id));
+}
+
+function deleteUngroupedWalks() {
+  const walks = ungroupedWalks();
+  if (!walks.length) return;
+  const device = state.devices[state.deviceId] || {};
+  const name = device.site || state.deviceId;
+  const grouped = state.walks.length - walks.length;
+  const dates = walks.map((w) => toDate(w.created_at)).filter(Boolean)
+    .sort((a, b) => a - b);
+  const range = dates.length
+    ? `\nDates: ${when(dates[0])} to ${when(dates[dates.length - 1])}.` : "";
+  const typed = prompt(
+    `Delete ${walks.length} ungrouped walk(s) from ${name}: on the device, ` +
+    `the records here, and any replay videos?${range}\n` +
+    `${grouped} grouped walk(s) shown here will be kept. ` +
+    "Walks confirmed into a group before this runs will also be kept.\n\n" +
+    "This includes new walks not yet confirmed into a person group. " +
+    "This cannot be undone. Type DELETE to confirm.");
+  if (typed === null) return;
+  if (typed.trim().toUpperCase() !== "DELETE") {
+    toast("Not deleted: type DELETE to confirm.", true);
+    return;
+  }
+  command("delete_ungrouped_walks", { walk_ids: walks.map((w) => w._id) });
+}
+
 function renderWalks() {
   const del = deletingIds();
+  const ungrouped = ungroupedWalks();
+  const deleteButton = $("deleteUngrouped");
+  deleteButton.hidden = !ungrouped.length;
+  deleteButton.textContent = `Delete ${ungrouped.length} ungrouped…`;
   $("walkCount").textContent = state.walks.length ? `${state.walks.length} shown, newest first` : "";
   $("noWalks").hidden = state.walks.length > 0;
   $("walks").innerHTML = state.walks.map((w) => {
@@ -828,6 +865,7 @@ const ACTION_NAMES = {
   refresh_status: "Refresh status", get_logs: "Get logs", pause_recording: "Pause recording",
   resume_recording: "Resume recording", restart_service: "Restart service", retry_uploads: "Retry uploads",
   sync_existing: "Send older walks", delete_walk: "Delete walk", delete_walks: "Delete walks",
+  delete_ungrouped_walks: "Delete ungrouped walks",
   clear_walks: "Clear all walks",
 };
 

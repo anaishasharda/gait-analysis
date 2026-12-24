@@ -36,7 +36,7 @@ service cloud.firestore {
                 && data.walk_id is string
                 && data.walk_id.size() > 0
                 && data.walk_id.size() < 200)
-            || (data.action == 'delete_walks'
+            || ((data.action == 'delete_walks' || data.action == 'delete_ungrouped_walks')
                 && data.walk_ids is list
                 && data.walk_ids.size() > 0
                 && data.walk_ids.size() <= 500));

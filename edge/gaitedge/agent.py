@@ -807,6 +807,34 @@ class Agent:
         log.warning("batch walk deletion: %s", text)
         return text
 
+    def delete_ungrouped_walks(self, job_ids) -> str:
+        """Delete named walks only if they are still ungrouped on this device.
+
+        The dashboard supplies ids it saw as ungrouped. Rechecking here
+        protects a walk staff confirmed into a person group after the
+        dashboard page loaded or while the command waited offline.
+        """
+        if not isinstance(job_ids, (list, tuple)) or not job_ids:
+            raise ValueError("no walk ids given")
+        if len(job_ids) > 500:
+            raise ValueError("too many walk ids (500 at most)")
+        ids = []
+        for job_id in job_ids:
+            if not isinstance(job_id, str) or not job_id or "/" in job_id \
+                    or "\\" in job_id or job_id.startswith("."):
+                raise ValueError("not a walk id")
+            if job_id not in ids:
+                ids.append(job_id)
+        ungrouped = [job_id for job_id in ids
+                     if self.person_assignments.assignment_for(job_id) is None]
+        grouped = len(ids) - len(ungrouped)
+        if not ungrouped:
+            return f"0 walk(s) deleted; {grouped} grouped walk(s) kept"
+        text = self.delete_walks(ungrouped)
+        if grouped:
+            text += f"; {grouped} grouped walk(s) kept"
+        return text
+
     def clear_walks(self) -> str:
         """Delete every stored walk not being recorded or analysed right now.
 

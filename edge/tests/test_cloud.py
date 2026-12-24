@@ -350,6 +350,38 @@ def test_dashboard_can_request_batch_deletion(cloud_agent):
     assert agent._find_job(second.id) is None
 
 
+def test_dashboard_delete_ungrouped_keeps_grouped_walks(cloud_agent):
+    from gaitedge.remote import CommandRunner
+
+    agent, firestore, _ = cloud_agent
+    grouped = _analysed_job(agent)
+    ungrouped = _analysed_job(agent)
+    while agent.spool.jobs("upload"):
+        agent._upload(agent.spool.next("upload"))
+    agent.person_assignments.confirm([grouped.id], display_name="Anaisha", room="Study")
+
+    # Even if the dashboard sends a stale grouped id, the device rechecks.
+    command = _command(
+        firestore, "delete_ungrouped_walks",
+        walk_ids=[grouped.id, ungrouped.id])
+    assert CommandRunner(agent, agent.cloud).run_pending() == 1
+    doc = firestore.docs[f"devices/test-device/commands/{command}"]
+    assert doc["status"] == "done"
+    assert "1 walk(s) deleted" in doc["result"]
+    assert "1 grouped walk(s) kept" in doc["result"]
+    assert agent._find_job(grouped.id) is not None
+    assert agent._find_job(ungrouped.id) is None
+    assert agent.cloud.process_deletions() == 1
+    assert f"devices/test-device/walks/{grouped.id}" in firestore.docs
+    assert f"devices/test-device/walks/{ungrouped.id}" not in firestore.docs
+
+    from pathlib import Path
+
+    rules = (Path(__file__).resolve().parents[2] / "dashboard" /
+             "firestore.rules").read_text()
+    assert "delete_ungrouped_walks" in rules
+
+
 def test_a_queued_deletion_waits_out_an_outage(cloud_agent):
     from gaitedge.cloud import CloudError
 
