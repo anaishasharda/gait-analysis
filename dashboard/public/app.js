@@ -100,6 +100,28 @@ function baselineProgress(p) {
     pct: Math.min(100, Math.round(100 * Math.min(
       reqWalks ? walks / reqWalks : 1, reqDays ? days / reqDays : 1))) };
 }
+function personAttention(p) {
+  const b = baselineProgress(p), r = p.recent || {};
+  const unnamed = personStatus(p) === "unnamed";
+  if (notSeenRecently(p) && p.last_usable_walk_at) {
+    return { priority: 1, label: "Not seen recently", tone: "warning",
+      why: `No usable walk since ${when(p.last_usable_walk_at)}. Check resident, hallway, or device.${unnamed ? " Name also needed." : ""}` };
+  }
+  if (unnamed) {
+    return { priority: 2, label: "Name needed", tone: "warning",
+      why: "Name on the hallway device while face pictures are visible." };
+  }
+  if (!baselineFormed(p)) {
+    return { priority: 3, label: "Baseline forming", tone: "watch",
+      why: `Keep collecting: ${b.walks} of ${b.reqWalks} eligible walks, ${b.days} of ${b.reqDays} days.` };
+  }
+  if (r.speed_mps_median == null && r.cadence_spm_median == null) {
+    return { priority: 4, label: "Collecting recent walks", tone: "watch",
+      why: `Baseline formed. Recent window has ${r.eligible_walks ?? 0} eligible walks across ${r.distinct_days ?? 0} days.` };
+  }
+  return { priority: 5, label: "No action", tone: "ok",
+    why: "Baseline formed and recent walks are available. Open trend only if staff have a concern." };
+}
 function walkState(w) {
   const s = w?.summary || {};
   if (w?.provisional === true || s.provisional === true) return "provisional";
@@ -300,25 +322,52 @@ async function command(action, extra = {}) {
 function renderPeopleSummary() {
   const people = state.people;
   const onlineCount = Object.values(state.devices).filter(online).length;
+  const queueTile = (filter, label, value, sub) =>
+    `<button class="tile queue-tile" type="button" data-people-filter="${filter}">
+      <span class="k">${esc(label)}</span><span class="v">${esc(value)}</span>
+      <span class="s">${esc(sub)}</span></button>`;
   $("peopleSummary").innerHTML = [
-    tile("People", people.length, "confirmed groups"),
-    tile("Baseline forming", people.filter((p) => !baselineFormed(p)).length, "not enough walks or days yet"),
-    tile("Not seen recently", people.filter(notSeenRecently).length, "no usable walk in 7 days"),
-    tile("Unnamed", people.filter((p) => personStatus(p) === "unnamed").length, "groups to name"),
-    tile("Devices online", `${onlineCount} / ${Object.keys(state.devices).length}`, "hallway units reporting"),
+    queueTile("attention", "Needs attention",
+      people.filter((p) => personAttention(p).priority <= 2).length,
+      "not seen or name needed"),
+    queueTile("stale", "Not seen recently",
+      people.filter((p) => personAttention(p).priority === 1).length,
+      "no usable walk in 7 days"),
+    queueTile("unnamed", "Unnamed",
+      people.filter((p) => personStatus(p) === "unnamed").length,
+      "name on hallway device"),
+    queueTile("forming", "Baseline forming",
+      people.filter((p) => !baselineFormed(p)).length,
+      "keep collecting walks"),
+    queueTile("all", "Devices online",
+      `${onlineCount} / ${Object.keys(state.devices).length}`,
+      "hallway units reporting"),
   ].join("");
+  $("peopleSummary").querySelectorAll("[data-people-filter]").forEach((b) => {
+    b.onclick = () => {
+      state.peopleFilter = b.dataset.peopleFilter;
+      $("peopleFilter").value = state.peopleFilter;
+      renderPeople();
+    };
+  });
 }
 
 function filteredPeople() {
   return state.people.filter((p) => {
+    if (state.peopleFilter === "attention" && personAttention(p).priority > 2) return false;
+    if (state.peopleFilter === "noaction" && personAttention(p).priority !== 5) return false;
     if (state.peopleFilter === "unnamed" && personStatus(p) !== "unnamed") return false;
     if (state.peopleFilter === "forming" && baselineFormed(p)) return false;
     if (state.peopleFilter === "formed" && !baselineFormed(p)) return false;
     if (state.peopleFilter === "stale" && !notSeenRecently(p)) return false;
     if (!state.peopleSearch) return true;
-    return [personName(p), p.room, p.person_group_id, p.grouping_status, personStatus(p)]
+    return [personName(p), p.room, personAttention(p).label, personAttention(p).why]
       .join(" ").toLowerCase().includes(state.peopleSearch);
-  });
+  }).sort((a, b) =>
+    personAttention(a).priority - personAttention(b).priority ||
+    (toDate(a.last_usable_walk_at)?.getTime() || 0) -
+      (toDate(b.last_usable_walk_at)?.getTime() || 0) ||
+    personName(a).localeCompare(personName(b), undefined, { numeric: true }));
 }
 
 function renderPeople() {
@@ -348,20 +397,23 @@ function renderPeople() {
     return;
   }
   $("peopleList").innerHTML = `<div class="scroll"><table class="people-table">
-    <thead><tr><th>Person</th><th>Last usable walk</th><th>Baseline</th>
-      <th class="num">Recent speed</th><th class="num">Recent cadence</th>
-      <th class="num">Walks</th></tr></thead>
+    <thead><tr><th>Resident</th><th>Attention</th><th>Why</th>
+      <th>Last usable walk</th><th>Walking change</th><th>Baseline</th></tr></thead>
     <tbody>${people.map((p) => {
-      const b = baselineProgress(p), r = p.recent || {};
+      const b = baselineProgress(p), r = p.recent || {}, a = personAttention(p);
+      const change = [
+        r.speed_change_mps != null ? `Speed ${signed(r.speed_change_mps, 2, " m/s")}` : "",
+        r.cadence_change_spm != null ? `Cadence ${signed(r.cadence_change_spm, 0)} steps/min` : "",
+      ].filter(Boolean).join("<br>");
       return `<tr data-person="${esc(p.person_group_id)}" class="${p.person_group_id === state.personId ? "sel" : ""}">
         <td><b>${esc(personName(p))}</b>${p.room ? `<div class="muted">Room ${esc(p.room)}</div>` : ""}</td>
+        <td>${pill(a.tone, a.label)}</td>
+        <td>${esc(a.why)}</td>
         <td>${p.last_usable_walk_at ? `${esc(when(p.last_usable_walk_at))}<div class="muted small">${esc(ago(p.last_usable_walk_at))}</div>` : "–"}</td>
+        <td>${change || "–"}${change ? `<div class="muted small">vs own baseline</div>` : ""}</td>
         <td>${baselineFormed(p) ? pill("ok", "formed") : pill("watch", "forming")}
           <div class="muted small">${b.walks} of ${b.reqWalks} walks · ${b.days} of ${b.reqDays} days</div>
-          <div class="progress"><span style="width:${b.pct}%"></span></div></td>
-        <td class="num">${r.speed_mps_median != null ? `${num(r.speed_mps_median, 2, " m/s")}<div class="muted small">${esc(signed(r.speed_change_mps, 2, " m/s"))} vs baseline</div>` : "–"}</td>
-        <td class="num">${r.cadence_spm_median != null ? `${num(r.cadence_spm_median, 0)}<div class="muted small">${esc(signed(r.cadence_change_spm, 0))} vs baseline</div>` : "–"}</td>
-        <td class="num">${p.walk_count ?? "–"}<div class="muted small">${p.provisional_walk_count ?? 0} provisional</div></td></tr>`;
+          <div class="progress"><span style="width:${b.pct}%"></span></div></td></tr>`;
     }).join("")}</tbody></table></div>`;
   $("peopleList").querySelectorAll("[data-person]").forEach((row) =>
     row.onclick = () => selectPerson(row.dataset.person));

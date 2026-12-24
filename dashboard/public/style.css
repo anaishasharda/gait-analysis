@@ -84,6 +84,9 @@ pre { background: #0f1c21; color: #cfe0e4; border-radius: 8px; padding: .7rem; m
 .mainnav { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1rem; }
 .navbtn { min-width: 7rem; }
 .summarytiles { margin: 0 0 1rem; }
+.queue-tile { text-align: left; font: inherit; color: inherit; cursor: pointer; }
+.queue-tile .k, .queue-tile .v, .queue-tile .s { display: block; }
+.queue-tile:hover { border-color: var(--accent); }
 .controls { display: flex; gap: .8rem; align-items: end; flex-wrap: wrap; margin: .8rem 0; }
 .controls label { display: block; font-weight: 600; font-size: .9rem; }
 .controls input, .controls select, .devicepick select {
