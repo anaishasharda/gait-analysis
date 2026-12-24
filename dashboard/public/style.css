@@ -4,6 +4,7 @@
   --warn: #9a6200; --warn-soft: #fdf1d8; --info: #1d5f9e; --info-soft: #e3eefa;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--ink);
   font: 14px/1.5 Inter, -apple-system, "Segoe UI", Roboto, sans-serif; }
 main { max-width: 1250px; margin: 0 auto; padding: 1rem; }
