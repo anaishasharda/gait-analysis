@@ -22,13 +22,19 @@ service cloud.firestore {
       return signedIn()
         && exists(/databases/$(database)/documents/staff/$(request.auth.uid));
     }
+    function staffNameMatches(value) {
+      let staff = get(/databases/$(database)/documents/staff/$(request.auth.uid)).data;
+      return value is string && value.size() > 0 && value.size() <= 100
+        && (value == staff.get('display_name', '') || value == staff.get('name', ''));
+    }
     function validCommand(data) {
       return data.keys().hasOnly(['action', 'walk_id', 'walk_ids', 'status',
-                                  'created_at', 'created_by', 'created_by_email'])
+                                  'created_at', 'created_by', 'created_by_email', 'created_by_name'])
         && data.status == 'pending'
         && data.created_by == request.auth.uid
         && data.created_at == request.time
         && (!('created_by_email' in data) || data.created_by_email == request.auth.token.email)
+        && (!('created_by_name' in data) || staffNameMatches(data.created_by_name))
         && (data.action in ['refresh_status', 'get_logs', 'pause_recording',
                             'resume_recording', 'restart_service', 'retry_uploads',
                             'sync_existing', 'delete_failed_walks', 'clear_walks']
@@ -46,7 +52,7 @@ service cloud.firestore {
       let changed = request.resource.data.diff(resource.data).affectedKeys();
       return changed.hasOnly(['display_name', 'room', 'updated_at',
                               'naming_updated_at', 'naming_source',
-                              'updated_by', 'updated_by_email'])
+                              'updated_by', 'updated_by_email', 'updated_by_name'])
         && request.resource.data.display_name is string
         && request.resource.data.display_name.size() <= 100
         && request.resource.data.room is string
@@ -56,7 +62,9 @@ service cloud.firestore {
         && request.resource.data.naming_source == 'dashboard'
         && request.resource.data.updated_by == request.auth.uid
         && (!('updated_by_email' in request.resource.data)
-            || request.resource.data.updated_by_email == request.auth.token.email);
+            || request.resource.data.updated_by_email == request.auth.token.email)
+        && (!('updated_by_name' in request.resource.data)
+            || staffNameMatches(request.resource.data.updated_by_name));
     }
 
     match /staff/{uid} {

@@ -25,7 +25,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
 const state = {
   user: null, view: "people", devices: {}, deviceId: null, walks: [], commands: [],
   walkId: null, pendingWalkId: null, people: [], personId: null, personWalks: [],
-  peopleSearch: "", peopleFilter: "all", walksSearch: "", peopleError: "", personFormDirty: false,
+  peopleSearch: "", peopleFilter: "all", walksSearch: "", staffName: "", peopleError: "", personFormDirty: false,
   personWalksLoaded: false, personWalksError: "",
   unsub: { devices: null, walks: null, commands: null, people: null, personWalks: null },
 };
@@ -169,12 +169,16 @@ onAuthStateChanged(auth, async (user) => {
   stopAll();
   state.user = user;
   $("signOut").hidden = !user;
-  $("who").textContent = user ? user.email || user.uid : "";
+  state.staffName = "";
+  $("who").textContent = user ? user.displayName || user.email || user.uid : "";
   $("login").hidden = !!user; $("notStaff").hidden = true; $("app").hidden = true;
   if (!user) return;
-  let staff = false;
-  try { staff = (await getDoc(doc(db, "staff", user.uid))).exists(); } catch (e) { staff = false; }
-  if (!staff) { $("uid").textContent = user.uid; $("notStaff").hidden = false; return; }
+  let staffDoc = null;
+  try { staffDoc = await getDoc(doc(db, "staff", user.uid)); } catch (e) { staffDoc = null; }
+  if (!staffDoc?.exists()) { $("uid").textContent = user.uid; $("notStaff").hidden = false; return; }
+  const staffData = staffDoc.data() || {};
+  state.staffName = String(staffData.display_name || staffData.name || "").trim();
+  $("who").textContent = state.staffName || user.displayName || user.email || user.uid;
   $("app").hidden = false;
   applyHashRoute();
   watchDevices();
@@ -353,6 +357,7 @@ async function command(action, extra = {}) {
     action, status: "pending", created_at: serverTimestamp(), created_by: state.user.uid, ...extra,
   };
   if (state.user.email) data.created_by_email = state.user.email;
+  if (state.staffName) data.created_by_name = state.staffName;
   try {
     await addDoc(collection(db, "devices", state.deviceId, "commands"), data);
     const device = state.devices[state.deviceId] || {};
@@ -627,6 +632,7 @@ function renderPersonDetail() {
       updated_by: state.user.uid,
     };
     if (state.user.email) data.updated_by_email = state.user.email;
+    if (state.staffName) data.updated_by_name = state.staffName;
     try {
       await updateDoc(doc(db, "facilities", facilityId, "people", p.person_group_id), data);
       state.personFormDirty = false;
@@ -915,7 +921,7 @@ function renderCommands() {
   $("commands").innerHTML = state.commands.map((c) => `<tr>
     <td style="white-space:nowrap">${esc(when(c.created_at))}</td>
     <td>${esc(ACTION_NAMES[c.action] || c.action)}${c.walk_id ? `<div class="muted" style="font-size:.78rem">${esc(c.walk_id)}</div>` : ""}${Array.isArray(c.walk_ids) ? `<div class="muted" style="font-size:.78rem">${c.walk_ids.length} walk(s)</div>` : ""}</td>
-    <td class="muted">${esc(c.created_by_email || "")}</td>
+    <td class="muted">${esc(c.created_by_name || c.created_by_email || "")}</td>
     <td>${pill(c.status, c.status)}</td>
     <td>${esc(c.result || "")}${c.output ? `<details><summary class="muted">show</summary><pre>${esc(c.output)}</pre></details>` : ""}</td>
   </tr>`).join("") || `<tr><td colspan="5" class="muted">No actions yet.</td></tr>`;
