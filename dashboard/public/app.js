@@ -686,6 +686,7 @@ function renderDevice() {
       <button class="btn" data-act="get_logs">Get recent logs</button>
       <button class="btn" data-act="retry_uploads">Retry uploads now</button>
       <button class="btn" data-act="sync_existing">Send older walks</button>
+      ${q.failed ? `<button class="btn danger" data-act="delete_failed_walks">Delete ${q.failed} failed walks…</button>` : ""}
       ${viewOnly ? "" : `<button class="btn" data-act="restart_service">Restart service</button>`}
       <button class="btn danger" data-act="clear_walks">Clear all walks…</button>
     </div></section>`;
@@ -696,6 +697,12 @@ function deviceAction(action) {
   const name = state.devices[state.deviceId]?.site || state.deviceId;
   if (action === "restart_service" &&
       !confirm(`Restart the service on ${name}? A walk being recorded is saved first; it is back in about 30 seconds.`)) return;
+  if (action === "delete_failed_walks") {
+    const failed = state.devices[state.deviceId]?.queue?.failed || 0;
+    const typed = prompt(`Delete ${failed} failed walk(s) from ${name}? Done and grouped walks will be kept. Any cloud copies of failed walks will also be deleted.\n\nThis cannot be undone. Type DELETE to confirm.`);
+    if (typed === null) return;
+    if (typed.trim().toUpperCase() !== "DELETE") { toast("Not deleted: type DELETE to confirm.", true); return; }
+  }
   if (action === "clear_walks") {
     const typed = prompt(`Delete ALL walks of ${name}: on the device, the records here, and the videos in Cloudinary?\n` +
       "Walks being recorded or analysed right now are kept. Calibration and settings are kept.\n\n" +
@@ -866,6 +873,7 @@ const ACTION_NAMES = {
   resume_recording: "Resume recording", restart_service: "Restart service", retry_uploads: "Retry uploads",
   sync_existing: "Send older walks", delete_walk: "Delete walk", delete_walks: "Delete walks",
   delete_ungrouped_walks: "Delete ungrouped walks",
+  delete_failed_walks: "Delete failed walks",
   clear_walks: "Clear all walks",
 };
 

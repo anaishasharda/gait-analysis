@@ -14,6 +14,7 @@ With cloud sync on, a deletion also removes the cloud copy.
 * ``/walks/media/<id>/overlay.mp4``  the annotated replay (device only)
 * ``POST /walks/delete``  ``{"id": ...}``        delete one walk
 * ``POST /walks/delete-many`` ``{"ids": [...]}`` delete a named set of walks
+* ``POST /walks/delete-failed`` ``{"confirm": "delete-failed"}`` delete failed walks
 * ``POST /walks/clear``   ``{"confirm": "clear"}``  delete every stored walk
 * ``POST /walks/recording``  ``{"paused": true|false}``  pause or resume
 
@@ -77,6 +78,16 @@ def post_routes(agent: "Agent") -> dict:
         except (RuntimeError, ValueError) as exc:
             return _json(409, {"ok": False, "message": str(exc)})
 
+    def delete_failed(body: dict):
+        if body.get("confirm") != "delete-failed":
+            return _json(400, {"ok": False,
+                               "message": 'send {"confirm": "delete-failed"}'})
+        try:
+            return _json(200, {"ok": True,
+                               "message": agent.delete_failed_walks()})
+        except RuntimeError as exc:
+            return _json(409, {"ok": False, "message": str(exc)})
+
     def clear(body: dict):
         if body.get("confirm") != "clear":
             return _json(400, {"ok": False, "message": 'send {"confirm": "clear"}'})
@@ -94,6 +105,7 @@ def post_routes(agent: "Agent") -> dict:
                            else "recording resumed"})
 
     return {"/walks/delete": delete, "/walks/delete-many": delete_many,
+            "/walks/delete-failed": delete_failed,
             "/walks/clear": clear, "/walks/recording": recording}
 
 
@@ -532,6 +544,7 @@ PAGE = r"""<!doctype html>
 <div class="card">
   <div style="display:flex;gap:.6rem;align-items:flex-start;flex-wrap:wrap">
     <div class="filters" id="filters" style="flex:1"></div>
+    <button class="btn danger" id="deleteFailed" title="delete failed walks only" hidden></button>
     <button class="btn danger" id="clearAll" title="delete every stored walk">Clear all walks…</button></div>
   <div class="scroll"><table>
     <thead><tr><th>Recorded</th><th>State</th><th class="num">Length</th><th>Result</th>
@@ -587,6 +600,8 @@ function renderFilters(d){
   const opts=[['all','all',total],['waiting','waiting',c.pending+c.processing+c.recording],['done','done',c.done+c.upload],['failed','failed',c.failed]];
   $('filters').innerHTML=opts.map(([k,l,n])=>`<button data-f="${k}" class="${filter===k?'on':''}">${l} (${n})</button>`).join('');
   $('filters').querySelectorAll('button').forEach(b=>b.onclick=()=>{filter=b.dataset.f;render();});
+  const del=$('deleteFailed'); del.hidden=!c.failed;
+  del.textContent=`Delete ${c.failed} failed…`;
 }
 
 function match(j){if(filter==='all')return true;if(filter==='waiting')return['pending','processing','recording'].includes(j.state);
@@ -670,6 +685,11 @@ async function deleteWalk(id){
   const cloud=last&&last.cloud?' It is also deleted from the cloud dashboard and video storage.':'';
   if(!confirm('Delete this walk, its video and its results from the device?'+cloud+'\n\nThis cannot be undone.'))return;
   if(await act('/walks/delete',{id})){select(null);poll(true);}}
+$('deleteFailed').onclick=async()=>{
+  const n=last?last.counts.failed:0, done=last?last.counts.done+last.counts.upload:0;
+  const typed=prompt(`Delete ${n} failed walks on this device? ${done} done/to-upload walks will be kept. Any cloud copies of failed walks will also be deleted.\n\nThis cannot be undone. Type DELETE to confirm.`);
+  if(typed===null)return; if(typed.trim().toUpperCase()!=='DELETE'){toast('not deleted: type DELETE to confirm',true);return;}
+  if(await act('/walks/delete-failed',{confirm:'delete-failed'})){select(null);poll(true);}};
 $('clearAll').onclick=async()=>{
   const n=last?last.jobs.length:0, cloud=last&&last.cloud?' and every walk of this device in the cloud':'';
   const typed=prompt(`Delete all ${n} stored walks on this device${cloud}? Walks being recorded or analysed right now are kept. Calibration and settings are kept.\n\nThis cannot be undone. Type CLEAR to confirm.`);

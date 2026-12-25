@@ -844,3 +844,38 @@ def test_people_summaries_sync_at_startup_then_hourly(cloud_agent, monkeypatch):
     assert agent.sync_people_periodically(now=100.0 + 7200 + 599) is False
     monkeypatch.setattr(agent.cloud, "sync_people", sync_people)
     assert agent.sync_people_periodically(now=100.0 + 7200 + 600) is True
+
+
+def test_delete_failed_walks_keeps_done_and_pending(cloud_agent):
+    from gaitedge import walks_page
+    from gaitedge.remote import CommandRunner
+
+    agent, firestore, _ = cloud_agent
+    done = _analysed_job(agent)
+    agent._upload(agent.spool.next("upload"))
+    failed = [_analysed_job(agent, "failed"), _analysed_job(agent, "failed")]
+    pending = agent.spool.new_job("test-device")
+    agent.spool.move(pending, "pending", "recorded")
+
+    status, _, body = walks_page.post_routes(agent)["/walks/delete-failed"](
+        {"confirm": "delete-failed"})
+    assert status == 200 and b"2 failed walk(s) deleted" in body
+    assert agent._find_job(done.id) is not None
+    assert agent._find_job(pending.id) is not None
+    assert all(agent._find_job(job.id) is None for job in failed)
+    assert f"devices/test-device/walks/{done.id}" in firestore.docs
+    assert agent.cloud.process_deletions() == 2
+
+    # Cloud command uses the same failed-only path.
+    failed_again = _analysed_job(agent, "failed")
+    command = _command(firestore, "delete_failed_walks")
+    assert CommandRunner(agent, agent.cloud).run_pending() == 1
+    doc = firestore.docs[f"devices/test-device/commands/{command}"]
+    assert doc["status"] == "done" and "1 failed walk(s) deleted" in doc["result"]
+    assert agent._find_job(done.id) is not None
+    assert agent._find_job(failed_again.id) is None
+
+    from pathlib import Path
+    rules = (Path(__file__).resolve().parents[2] / "dashboard" /
+             "firestore.rules").read_text()
+    assert "delete_failed_walks" in rules

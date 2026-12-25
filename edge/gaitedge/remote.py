@@ -36,6 +36,7 @@ ACTIONS = {
     "delete_walk": False,
     "delete_walks": False,
     "delete_ungrouped_walks": False,
+    "delete_failed_walks": False,
     "clear_walks": False,
 }
 EXPIRE_S = 15 * 60
@@ -155,6 +156,8 @@ class CommandRunner:
             if action == "delete_ungrouped_walks":
                 return agent.delete_ungrouped_walks(walk_ids), None
             return agent.delete_walks(walk_ids), None
+        if action == "delete_failed_walks":
+            return agent.delete_failed_walks(), None
         if action == "clear_walks":
             return agent.clear_walks(), None
         raise ValueError(f"unknown action {action!r}")

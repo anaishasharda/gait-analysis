@@ -835,6 +835,30 @@ class Agent:
             text += f"; {grouped} grouped walk(s) kept"
         return text
 
+    def delete_failed_walks(self) -> str:
+        """Delete only walks in the failed state, preserving usable walks."""
+        lock = self._locked()
+        try:
+            jobs = self.spool.jobs("failed")
+            ids = [job.id for job in jobs]
+            for job in jobs:
+                public_id = ((job.data.get("cloud") or {}).get("video") or {}).get(
+                    "public_id") or (job.data.get("cloud") or {}).get("public_id")
+                shutil.rmtree(job.dir, ignore_errors=True)
+                if self.cloud is not None:
+                    self.cloud.queue_deletion(job.id, public_id)
+        finally:
+            lock.release()
+        if ids:
+            self.person_assignments.remove_walks(ids)
+        self._health_cache = None
+        self._disk_cache = None
+        log.warning("failed walks deleted: %d", len(ids))
+        text = f"{len(ids)} failed walk(s) deleted on the device"
+        if self.cloud is not None and ids:
+            text += "; any cloud copies are being deleted"
+        return text
+
     def clear_walks(self) -> str:
         """Delete every stored walk not being recorded or analysed right now.
 
