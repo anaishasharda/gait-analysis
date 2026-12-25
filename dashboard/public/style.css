@@ -112,10 +112,11 @@ pre { background: #0f1c21; color: #cfe0e4; border-radius: 8px; padding: .7rem; m
 .trendchart { width: 100%; height: auto; display: block; }
 .trendchart text { fill: var(--muted); font-size: 12px; }
 .chart-axis { stroke: var(--line); stroke-width: 1; }
-.chart-band { fill: var(--accent-soft); opacity: .75; }
+.chart-band { fill: #bfe3dc; opacity: .9; stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.chart-range line { stroke: var(--accent); stroke-width: 4; stroke-linecap: round; opacity: .78; }
 .chart-baseline { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 6 5; }
 .chart-recent { stroke: var(--info); stroke-width: 2; }
-.dot-eligible { fill: var(--accent); stroke: var(--accent); stroke-width: 2; }
+.dot-eligible { fill: var(--accent); stroke: #fff; stroke-width: 2; }
 .dot-provisional { fill: var(--card); stroke: var(--warn); stroke-width: 2.5; }
 .chartlegend { font-size: .78rem; margin-top: .35rem; }
 .nameform { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .4rem; }

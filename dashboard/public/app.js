@@ -485,7 +485,11 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
         strides >= 6 && (dayWalks.length >= 2 || maxStrides >= 4) };
   });
   if (!points.length) {
-    return `<div class="chartcard"><h3>${esc(title)}</h3>
+    const tickStep = Math.max(1, Math.ceil(points.length / 6));
+  const xTicks = points.filter((_, i) => i % tickStep === 0 || i === points.length - 1)
+    .map((point) => `<text x="${Math.min(W - R - 18, Math.max(L + 18, X(point.x))).toFixed(1)}"
+      y="${H - 12}" text-anchor="middle">${esc(new Date(point.x).toLocaleDateString([], { day: "numeric", month: "short" }))}</text>`).join("");
+  return `<div class="chartcard"><h3>${esc(title)}</h3>
       <p class="muted">No measured walks for this chart yet.</p></div>`;
   }
   const W = 640, H = 220, L = 54, R = 18, T = 18, B = 38;
@@ -508,12 +512,20 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
     ? `<line x1="${L}" x2="${W - R}" y1="${Y(recent)}" y2="${Y(recent)}" class="chart-recent"></line>` : "";
   const dots = points.map((point) => {
     const range = point.min !== point.max
-      ? `<line x1="${X(point.x).toFixed(1)}" x2="${X(point.x).toFixed(1)}"
-          y1="${Y(point.max).toFixed(1)}" y2="${Y(point.min).toFixed(1)}" class="chart-axis"></line>` : "";
-    return `${range}<circle cx="${X(point.x).toFixed(1)}" cy="${Y(point.y).toFixed(1)}" r="5"
+      ? `<g class="chart-range"><line x1="${X(point.x).toFixed(1)}" x2="${X(point.x).toFixed(1)}"
+          y1="${Y(point.max).toFixed(1)}" y2="${Y(point.min).toFixed(1)}"></line>
+          <line x1="${(X(point.x) - 7).toFixed(1)}" x2="${(X(point.x) + 7).toFixed(1)}"
+          y1="${Y(point.max).toFixed(1)}" y2="${Y(point.max).toFixed(1)}"></line>
+          <line x1="${(X(point.x) - 7).toFixed(1)}" x2="${(X(point.x) + 7).toFixed(1)}"
+          y1="${Y(point.min).toFixed(1)}" y2="${Y(point.min).toFixed(1)}"></line></g>` : "";
+    return `${range}<circle cx="${X(point.x).toFixed(1)}" cy="${Y(point.y).toFixed(1)}" r="6"
       class="${point.contributing ? "dot-eligible" : "dot-provisional"}">
       <title>${esc(point.day)}: daily median ${esc(num(point.y, digits, unit))}, ${point.walks.length} walk(s), ${point.strides} strides, range ${esc(num(point.min, digits))}-${esc(num(point.max, digits, unit))}${point.contributing ? "" : point.complete ? " (not enough pooled strides)" : " (today, still collecting)"}</title></circle>`;
   }).join("");
+  const tickStep = Math.max(1, Math.ceil(points.length / 6));
+  const xTicks = points.filter((_, i) => i % tickStep === 0 || i === points.length - 1)
+    .map((point) => `<text x="${Math.min(W - R - 18, Math.max(L + 18, X(point.x))).toFixed(1)}"
+      y="${H - 12}" text-anchor="middle">${esc(new Date(point.x).toLocaleDateString([], { day: "numeric", month: "short" }))}</text>`).join("");
   return `<div class="chartcard"><h3>${esc(title)}</h3>
     <svg class="trendchart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)} trend">
       ${band}${baselineLine}${recentLine}
@@ -521,11 +533,10 @@ function chartSvg(title, unit, walks, metric, baseline, recent, digits) {
       <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" class="chart-axis"></line>
       <text x="${L - 6}" y="${T + 4}" text-anchor="end">${esc(num(maxY, digits))}</text>
       <text x="${L - 6}" y="${H - B}" text-anchor="end">${esc(num(minY, digits))}</text>
-      <text x="${L}" y="${H - 12}">${esc(new Date(minX).toLocaleDateString([], { day: "numeric", month: "short" }))}</text>
-      <text x="${W - R}" y="${H - 12}" text-anchor="end">${esc(new Date(maxX).toLocaleDateString([], { day: "numeric", month: "short" }))}</text>
+      ${xTicks}
       ${dots}
     </svg>
-    <div class="chartlegend muted">One dot per day: daily median · Line: that day's range · Filled: completed good day · Hollow: today or not enough pooled strides</div></div>`;
+    <div class="chartlegend muted">One dot per day: daily median · Thick line with caps: that day's range · Filled: completed good day · Hollow: today or not enough pooled strides</div></div>`;
 }
 
 function renderPersonDetail() {
