@@ -83,6 +83,12 @@
             </label>
             <button class="btn danger" type="button" id="deleteUngrouped" hidden></button>
           </div>
+          <div class="controls">
+            <label>Search walks
+              <input id="walksSearch" type="search"
+                placeholder="Name, room, eligible, provisional, date, result">
+            </label>
+          </div>
           <div class="scroll">
             <table>
               <thead><tr><th>Recorded</th><th>Person</th><th>Result</th><th>Baseline</th>
@@ -91,7 +97,7 @@
               <tbody id="walks"></tbody>
             </table>
           </div>
-          <p id="noWalks" class="muted" hidden>No walks from this device yet.</p>
+          <p id="noWalks" class="muted" hidden>No walks match this search.</p>
         </section>
         <div id="walkDetail"></div>
       </section>

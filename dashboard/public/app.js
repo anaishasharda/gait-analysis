@@ -25,7 +25,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
 const state = {
   user: null, view: "people", devices: {}, deviceId: null, walks: [], commands: [],
   walkId: null, pendingWalkId: null, people: [], personId: null, personWalks: [],
-  peopleSearch: "", peopleFilter: "all", peopleError: "", personFormDirty: false,
+  peopleSearch: "", peopleFilter: "all", walksSearch: "", peopleError: "", personFormDirty: false,
   personWalksLoaded: false, personWalksError: "",
   unsub: { devices: null, walks: null, commands: null, people: null, personWalks: null },
 };
@@ -243,6 +243,9 @@ $("peopleSearch").addEventListener("input", (e) => {
 });
 $("peopleFilter").addEventListener("change", (e) => {
   state.peopleFilter = e.target.value; renderPeople();
+});
+$("walksSearch").addEventListener("input", (e) => {
+  state.walksSearch = e.target.value.trim().toLowerCase(); renderWalks();
 });
 $("walkDevice").addEventListener("change", (e) => selectDevice(e.target.value));
 $("deleteUngrouped").addEventListener("click", deleteUngroupedWalks);
@@ -769,15 +772,35 @@ function deleteUngroupedWalks() {
   command("delete_ungrouped_walks", { walk_ids: walks.map((w) => w._id) });
 }
 
+function walkMatchesSearch(w) {
+  if (!state.walksSearch) return true;
+  const s = w.summary || {}, m = w.metrics || {}, person = personForWalk(w);
+  const device = state.devices[state.deviceId] || {};
+  const haystack = [
+    w._id, w.device_id, device.name, device.site, w.site, w.created_at,
+    w.created_at_local, when(w.created_at), personName(person), person?.room,
+    person ? `Room ${person.room || ""}` : "Not grouped", w.person_group_id,
+    w.grouping_status, walkState(w), walkResult(w).tone, walkResult(w).headline,
+    s.detail, s.view, w.trigger, m.gait_speed_mps, m.cadence_spm,
+    s.quality_score, s.strides_valid, w.duration_s,
+    ...(w.flags || []).flatMap((f) => [f.code, f.message]),
+  ].filter((v) => v != null).join(" ").toLowerCase();
+  return state.walksSearch.split(/\s+/).every((term) => haystack.includes(term));
+}
+
 function renderWalks() {
   const del = deletingIds();
   const ungrouped = ungroupedWalks();
   const deleteButton = $("deleteUngrouped");
   deleteButton.hidden = !ungrouped.length;
   deleteButton.textContent = `Delete ${ungrouped.length} ungrouped…`;
-  $("walkCount").textContent = state.walks.length ? `${state.walks.length} shown, newest first` : "";
-  $("noWalks").hidden = state.walks.length > 0;
-  $("walks").innerHTML = state.walks.map((w) => {
+  const shownWalks = state.walks.filter(walkMatchesSearch);
+  $("walkCount").textContent = state.walks.length
+    ? `${shownWalks.length} of ${state.walks.length} shown, newest first` : "";
+  $("noWalks").hidden = shownWalks.length > 0;
+  $("noWalks").textContent = state.walks.length
+    ? "No walks match this search." : "No walks from this device yet.";
+  $("walks").innerHTML = shownWalks.map((w) => {
     const s = w.summary || {}, m = w.metrics || {};
     const deleting = del.all || del.ids.has(w._id);
     const person = personForWalk(w), ws = walkState(w);
